@@ -35,8 +35,11 @@
 #define random_bytes(B,L) BCryptGenRandom(NULL ,(PUCHAR)(B),(L), BCRYPT_USE_SYSTEM_PREFERRED_RNG)
 #endif
 
-#include <errmsg.h>
+#ifndef MYSQL_SERVER
 #include <ma_global.h>
+#endif
+
+#include <errmsg.h>
 #include <mysql.h>
 #include <mysql/client_plugin.h>
 #include <string.h>
@@ -282,7 +285,7 @@ static int auth(MYSQL_PLUGIN_VIO *vio, MYSQL *mysql)
   return CR_OK;
 }
 
-static int hash_password(MYSQL *mysql, unsigned char *out, size_t *outlen)
+static int hash_password_bin(MYSQL *mysql, unsigned char *out, size_t *outlen)
 {
   struct Cached_key *cached= (struct Cached_key *)mysql->plugin_data;
 
@@ -310,5 +313,5 @@ MARIADB_CLIENT_PLUGIN_EXPORT struct st_mysql_client_plugin_AUTHENTICATION
   .version= {0,1,1},
   .license= "LGPL",
   .authenticate_user= auth,
-  .hash_password_bin= hash_password
+  .hash_password_bin= hash_password_bin
 };
