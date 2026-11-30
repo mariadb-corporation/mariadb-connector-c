@@ -5104,10 +5104,18 @@ my_bool mariadb_get_infov(MYSQL *mysql, enum mariadb_value value, void *arg, ...
       goto error;
     break;
   case MARIADB_CONNECTION_BYTES_READ:
-    *((size_t *)arg)= mysql->net.pvio->bytes_read;
+    /* net.pvio is NULL once the connection is closed; report an error
+       instead of dereferencing it (callers handle failure gracefully). */
+    if (mysql && mysql->net.pvio)
+      *((size_t *)arg)= mysql->net.pvio->bytes_read;
+    else
+      goto error;
     break;
   case MARIADB_CONNECTION_BYTES_SENT:
-    *((size_t *)arg)= mysql->net.pvio->bytes_sent;
+    if (mysql && mysql->net.pvio)
+      *((size_t *)arg)= mysql->net.pvio->bytes_sent;
+    else
+      goto error;
     break;
   default:
     va_end(ap);
