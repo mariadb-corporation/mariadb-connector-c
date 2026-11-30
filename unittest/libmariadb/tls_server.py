@@ -32,7 +32,7 @@ class TlsServer():
             self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self.server.bind((self.host, self.port))
             print("# tls dummy_server started: ", self.host, self.port, flush=True)
-            self.server.listen()
+            self.server.listen(16)
         except Exception as e:
             print("Couldn't start tls_server", flush=True)
             print(e, flush=True)
@@ -50,6 +50,15 @@ class TlsServer():
             print(e, flush=True)
             return 0
         return 1
+
+    def recv_exact(self, conn, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                return bytes(buf)
+            buf.extend(chunk)
+        return bytes(buf)
 
     def generate_cert(self,
                       create_new=False,
@@ -280,8 +289,12 @@ class TlsServer():
 
     def accept(self):
         self.check_server()
-        conn, addr = self.server.accept()
-        return (conn, addr)
+        while True:
+            try:
+                conn, addr = self.server.accept()
+                return (conn, addr)
+            except BlockingIOError:
+                continue
 
     def run(self):
         while not self.end:
@@ -300,23 +313,24 @@ class TlsServer():
                     continue
 
                 print("# Waiting for initial client packet (CMD/SSLRequest)...", flush=True)
-                reply = connection.recv(4096)
-                if not reply:
+                header = self.recv_exact(connection, 4)
+                if not header:
                     print("# Client closed connection before sending data", flush=True)
                     connection.close()
                     continue
 
-                print(f"# Received packet ({len(reply)} bytes): {reply[:10]}...", flush=True)
-
-                if reply[:4] == b'CMD:':
+                if header == b'CMD:':
+                    cmd_body = connection.recv(4096)
+                    print(f"# Received CMD packet ({4 + len(cmd_body)} bytes)", flush=True)
                     print("# Handling CMD request...", flush=True)
-                    if self.set_tls_context(reply[4:]):
+                    if self.set_tls_context(cmd_body):
                         connection.sendall(b'OK')
                         print("# Sent OK response to CMD", flush=True)
                     connection.close()
                     continue
 
-                elif reply[:4] == b'QUIT':
+                elif header == b'QUIT':
+                    print("# Received QUIT packet", flush=True)
                     print("# Exiting tls_dummy_server", flush=True)
                     try:
                         connection.close()
@@ -325,7 +339,18 @@ class TlsServer():
                     return
 
                 else:
+                    if len(header) < 4:
+                        print("# Incomplete packet header", flush=True)
+                        connection.close()
+                        continue
+
+                    # Parse exact MySQL SSLRequest payload length (3-byte little-endian)
+                    # so we do not consume the following TLS ClientHello packet.
+                    payload_len = int.from_bytes(header[:3], "little")
+                    payload = self.recv_exact(connection, payload_len)
+                    print(f"# Received SSLRequest ({4 + len(payload)} bytes)", flush=True)
                     print("# Starting TLS wrap_socket()...", flush=True)
+
                     if not self.context:
                         print("# ERROR: SSLContext is None!", flush=True)
                         connection.close()
