@@ -17,6 +17,7 @@ from cryptography.x509 import ObjectIdentifier
 if hasattr(signal, "SIGPIPE"):
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
 
+
 class TlsServer():
 
     def __init__(self, *args, **kwargs):
@@ -87,15 +88,11 @@ class TlsServer():
                 not_before = now + datetime.timedelta(seconds=validityStartInSeconds)
                 not_after = now + datetime.timedelta(seconds=validityEndInSeconds)
 
-                # Always include IP SANs for local loopback so CONC-846 verification passes
-                san_names = [
-                    x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
-                    x509.IPAddress(ipaddress.ip_address("::1")),
-                    x509.DNSName("localhost")
-                ]
-
-                # Subject Alternative Name parsing
+                # Subject Alternative Name parsing:
+                # When SAN is explicitly provided, use only the specified entries so
+                # negative IP/hostname tests against 127.0.0.1/localhost do not match defaults.
                 if SAN:
+                    san_names = []
                     for entry in SAN.split(","):
                         entry = entry.strip()
                         if entry.startswith("IP:") or entry.startswith("IP.1:"):
@@ -106,8 +103,15 @@ class TlsServer():
                             san_names.append(x509.DNSName(dns_str))
                         else:
                             san_names.append(x509.DNSName(entry))
-                elif commonName and commonName != "commonName":
-                    san_names.append(x509.DNSName(commonName))
+                else:
+                    # Default loopback SANs so CONC-846 verification passes when SAN is omitted
+                    san_names = [
+                        x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+                        x509.IPAddress(ipaddress.ip_address("::1")),
+                        x509.DNSName("localhost")
+                    ]
+                    if commonName and commonName != "commonName":
+                        san_names.append(x509.DNSName(commonName))
 
                 san_ext = x509.SubjectAlternativeName(san_names)
 
@@ -138,7 +142,7 @@ class TlsServer():
                         builder = builder.add_extension(
                             x509.UnrecognizedExtension(dummy_oid, b"invalid_critical_data"),
                             critical=True
-                    )
+                        )
 
                     builder._not_valid_before = not_before
                     builder._not_valid_after = not_after
@@ -198,7 +202,6 @@ class TlsServer():
                             format=serialization.PrivateFormat.TraditionalOpenSSL,
                             encryption_algorithm=serialization.NoEncryption()))
                     return 1
-
 
                 # Branch B: CA-Signed Leaf Certificate
                 ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -355,6 +358,7 @@ class TlsServer():
                     connection.close()
                 except Exception:
                     pass
+
 
 # Hardcoded server hello packet
 server_hello = b'R\x00\x00\x00\n11.4.2-MariaDB\x00\xff\x01\x00\x00Nv\

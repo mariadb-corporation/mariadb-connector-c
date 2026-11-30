@@ -165,9 +165,11 @@ static int tls_abort_after_handshake(MARIADB_TLS *ctls, unsigned int flags)
   #define CLOSE_SOCKET(s) closesocket(s)
   #define IS_VALID_SOCKET(s) ((s) != INVALID_SOCKET)
 #else
+  #include <sys/types.h>
   #include <sys/socket.h>
   #include <netinet/in.h>
   #include <arpa/inet.h>
+  #include <netdb.h>
   #include <unistd.h>
   #define SOCKET int
   #define CLOSE_SOCKET(s) close(s)
@@ -177,29 +179,36 @@ static int tls_abort_after_handshake(MARIADB_TLS *ctls, unsigned int flags)
 
 static int wait_for_tls_server(const char *host, int port, int max_retries)
 {
+  struct addrinfo hints, *res= NULL, *rp;
+  char port_str[16];
   int i;
-  for (i = 0; i < max_retries; i++)
+
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family= AF_UNSPEC;
+  hints.ai_socktype= SOCK_STREAM;
+  hints.ai_protocol= IPPROTO_TCP;
+  snprintf(port_str, sizeof(port_str), "%d", port);
+
+  for (i= 0; i < max_retries; i++)
   {
-    SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (IS_VALID_SOCKET(sock))
+    if (getaddrinfo(host, port_str, &hints, &res) == 0)
     {
-      struct sockaddr_in addr;
-      memset(&addr, 0, sizeof(addr));
-      addr.sin_family = AF_INET;
-      addr.sin_port = htons((unsigned short)port);
-
-#ifdef WIN32
-      InetPtonA(AF_INET, host, &addr.sin_addr);
-#else
-      inet_pton(AF_INET, host, &addr.sin_addr);
-#endif
-
-      if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0)
+      for (rp= res; rp != NULL; rp= rp->ai_next)
       {
-        CLOSE_SOCKET(sock);
-        return OK;
+        SOCKET sock= socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (IS_VALID_SOCKET(sock))
+        {
+          if (connect(sock, rp->ai_addr, (int)rp->ai_addrlen) == 0)
+          {
+            CLOSE_SOCKET(sock);
+            freeaddrinfo(res);
+            return OK;
+          }
+          CLOSE_SOCKET(sock);
+        }
       }
-      CLOSE_SOCKET(sock);
+      freeaddrinfo(res);
+      res= NULL;
     }
     Sleep(500);
   }
@@ -808,68 +817,89 @@ static int stop_tls_server(MYSQL *my __attribute__((unused)))
   return OK;
 }
 
-static int tls_wildcard_callback(MARIADB_TLS *ctls, unsigned int flags)
+static int test_cert_wildcard(MYSQL *my __attribute__((unused)))
 {
-  MYSQL *mysql= ctls->pvio->mysql;
-  
-  free(mysql->host);
-  mysql->host= strdup("test.example.com");
-  flags= MARIADB_TLS_VERIFY_HOST;
+  const char *dot;
+  char wildcard_match[256];
+  char wildcard_sub[256];
+  char wildcard_double[256];
+  size_t i;
 
-  ma_pvio_tls_verify_server_cert(ctls, flags);
-
-  /* Indicate error, since the dummy server can't handle further client server
-     communication after TLS handshake */
-  mysql->net.tls_verify_status|= MARIADB_TLS_VERIFY_ERROR;
-  my_set_error(mysql, CR_SSL_CONNECTION_ERROR, SQLSTATE_UNKNOWN,
-               ER(CR_SSL_CONNECTION_ERROR),
-               "Certificate verification aborted.");
-  return 1;
-}
-
-static int test_cert_wildcard(MYSQL *my __attribute((unused)))
-{
-  MYSQL *mysql= mysql_init(NULL);
   CHECK_DUMMY_SERVER();
-  if (set_tls_dummy_options("CMD:create_new=True commonName='*.example.com'"))
-  {
-    diag("Error when setting TLS options");
-    return FAIL;
-  }
-  mysql_ssl_set(mysql, NULL, NULL, NULL, NULL, NULL);
-  set_verify(mysql, 1);
-  mysql_optionsv(mysql, MARIADB_OPT_TLS_VERIFICATION_CALLBACK, tls_wildcard_callback);
 
-  if (!my_test_connect(mysql, tls_dummy_host, "tlsuser", "foo", NULL, tls_dummy_port, NULL, 0, 0))
+  if (!tls_dummy_host || ma_is_ip_address(tls_dummy_host))
   {
-    CHECK_NO_TLS_FLAG(mysql, MARIADB_TLS_VERIFY_HOST, "Hostname verification didn't pass");
-#ifndef HAVE_SCHANNEL
-    CHECK_TLS_FLAGS(mysql, MARIADB_TLS_VERIFY_TRUST, "Self signed certificate expected");
-#endif
-    mysql_close(mysql);
-  } else {
-    mysql_close(mysql);
-    return FAIL;
+    diag("Skipping wildcard test: tls_dummy_host (%s) is an IP address",
+         tls_dummy_host ? tls_dummy_host : "NULL");
+    return SKIP;
   }
 
-  mysql= mysql_init(NULL);
-  if (set_tls_dummy_options("CMD:create_new=True commonName='*.noexample.com'"))
+  /* Wildcards require at least two domain labels after '*.' (e.g. '*.example.com',
+     not '*.com' or '*.local'), so tls_dummy_host needs at least two dots. */
+  dot= strchr(tls_dummy_host, '.');
+  if (!dot || dot == tls_dummy_host || !strchr(dot + 1, '.'))
   {
-    diag("Error when setting TLS options");
-    return FAIL;
+    diag("Skipping wildcard test: tls_dummy_host '%s' needs at least two domain labels (e.g. host.domain.tld)",
+         tls_dummy_host);
+    return SKIP;
   }
-  mysql_ssl_set(mysql, NULL, NULL, NULL, NULL, NULL);
-  set_verify(mysql, 1);
-  mysql_optionsv(mysql, MARIADB_OPT_TLS_VERIFICATION_CALLBACK, tls_wildcard_callback);
 
-  if (!my_test_connect(mysql, tls_dummy_host, "tlsuser", "foo", NULL, tls_dummy_port, NULL, 0, 0))
+  /* Example for "sub.dgtmain.local":
+     - "*.dgtmain.local"     -> valid: matches single leftmost label
+     - "*.sub.dgtmain.local" -> invalid: '*' requires a subdomain label
+     - "*.*.dgtmain.local"   -> invalid: multiple wildcards are forbidden
+     - "*.noexample.com"     -> invalid: domain mismatch */
+  snprintf(wildcard_match, sizeof(wildcard_match), "*%s", dot);
+  snprintf(wildcard_sub, sizeof(wildcard_sub), "*.%s", tls_dummy_host);
+  snprintf(wildcard_double, sizeof(wildcard_double), "*.*%s", dot);
+
   {
-    CHECK_TLS_FLAGS(mysql, MARIADB_TLS_VERIFY_HOST, "Hostname verification passed with wrong wildcard");
-    mysql_close(mysql);
-  } else {
-    mysql_close(mysql);
-    return FAIL;
+    struct {
+      const char *pattern;
+      int expect_mismatch;
+    } cases[] = {
+      { wildcard_match,    0 },
+      { wildcard_sub,      1 },
+      { wildcard_double,   1 },
+      { "*.noexample.com", 1 }
+    };
+
+    for (i= 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+      MYSQL *mysql= mysql_init(NULL);
+      char dummy_options[512];
+      unsigned int status= 0;
+      int mismatch;
+
+      snprintf(dummy_options, sizeof(dummy_options),
+               "CMD:create_new=True commonName='%s' SAN='DNS:%s'",
+               cases[i].pattern, cases[i].pattern);
+      if (set_tls_dummy_options(dummy_options))
+      {
+        diag("Error setting TLS options for pattern %s", cases[i].pattern);
+        mysql_close(mysql);
+        return FAIL;
+      }
+
+      mysql_ssl_set(mysql, NULL, NULL, "./selfsigned.pem", NULL, NULL);
+      set_verify(mysql, 1);
+
+      (void)my_test_connect(mysql, tls_dummy_host, "tlsuser", "foo", NULL,
+                            tls_dummy_port, NULL, 0, 0);
+
+      mariadb_get_infov(mysql, MARIADB_TLS_VERIFY_STATUS, &status);
+      mismatch= (status & MARIADB_TLS_VERIFY_HOST) != 0;
+
+      diag("host=%s cert=%s -> mismatch=%d (expected %d)",
+           tls_dummy_host, cases[i].pattern, mismatch, cases[i].expect_mismatch);
+
+      mysql_close(mysql);
+
+      FAIL_IF(mismatch != cases[i].expect_mismatch,
+              "Unexpected wildcard hostname verification result");
+    }
   }
+
   return OK;
 }
 
@@ -1032,6 +1062,8 @@ static int test_auth_switch_hostname_mismatch(MYSQL *my __attribute__((unused)))
   MYSQL *mysql;
   char dummy_options[256];
 
+  CHECK_DUMMY_SERVER();
+
   if (is_local_connection(tls_dummy_host))
   {
     diag("hostname verification doesn't work on safe/local connections");
@@ -1039,48 +1071,31 @@ static int test_auth_switch_hostname_mismatch(MYSQL *my __attribute__((unused)))
   }
 
   mysql= mysql_init(NULL);
-  /* 
+  /*
     Configure the TLS dummy server to generate a certificate with a CN/SAN
     that does NOT match our target connection host (tls_dummy_host).
   */
   snprintf(dummy_options, sizeof(dummy_options),
-           "CMD:create_new=True commonName='wrong.host.domain'");
+           "CMD:create_new=True commonName='wrong.host.domain' SAN='DNS.1:wrong.host.domain'");
   if (set_tls_dummy_options(dummy_options))
   {
     diag("Error when configuring TLS dummy server options");
+    mysql_close(mysql);
     return FAIL;
   }
 
-  if (set_tls_dummy_options("CMD:KEY_FILE='@CC_BINARY_DIR@/unittest/libmariadb/certs/server-key.pem' CERT_FILE='@CC_BINARY_DIR@/unittest/libmariadb/certs/server-cert.pem'"))
-  {
-    diag("Error when setting TLS options");
-    return FAIL;
-  }
-
-
-  /* Force TLS and turn on strict server certificate / hostname verification */
-  mysql_ssl_set(mysql, NULL, NULL, "@CC_BINARY_DIR@/unittest/libmariadb/certs/cacert.pem", NULL, NULL);
+  /* Trust the generated selfsigned.pem so trust succeeds and hostname check is isolated */
+  mysql_ssl_set(mysql, NULL, NULL, "./selfsigned.pem", NULL, NULL);
   set_verify(mysql, 1);
   mysql_optionsv(mysql, MARIADB_OPT_TLS_VERIFICATION_CALLBACK, tls_abort_after_handshake);
 
-  /*
-    Attempt connection to tls_dummy_host with a user requiring an auth switch.
-    The client MUST fail immediately upon hostname verification failure during TLS.
-    It MUST NOT proceed to send authentication credentials.
-  */
-  (void)my_test_connect(mysql, tls_dummy_host, "tlsuser", strong_pwd, NULL, 
-                      tls_dummy_port, NULL, 0, 0);
-  {
-    unsigned int status;
-    mariadb_get_infov(mysql, MARIADB_TLS_VERIFY_STATUS, &status);
-    diag("status: %d", status);
-  }
-  /* Assert that hostname verification failed and set the appropriate TLS verify error flag */
-  CHECK_TLS_FLAGS(mysql, MARIADB_TLS_VERIFY_HOST, 
+  (void)my_test_connect(mysql, tls_dummy_host, "tlsuser", strong_pwd, NULL,
+                        tls_dummy_port, NULL, 0, 0);
+
+  CHECK_TLS_FLAGS(mysql, MARIADB_TLS_VERIFY_HOST,
                   "MARIADB_TLS_VERIFY_HOST error flag was expected on hostname mismatch");
 
-  /* Ensure connection error is reported as CR_SSL_CONNECTION_ERROR */
-  FAIL_IF(mysql_errno(mysql) != CR_SSL_CONNECTION_ERROR, 
+  FAIL_IF(mysql_errno(mysql) != CR_SSL_CONNECTION_ERROR,
           "Expected CR_SSL_CONNECTION_ERROR on hostname mismatch");
 
   mysql_close(mysql);
@@ -1212,6 +1227,133 @@ end:
 }
 #endif
 
+/*
+ * Test A: Hostname verification when connecting via IP address (including 127.0.0.1).
+ * Skips only if tls_dummy_host is not an IP address.
+ */
+static int test_hostname_check_ip(MYSQL *my __attribute__((unused)))
+{
+  MYSQL *mysql;
+  char dummy_options[256];
+  const char *wrong_ip;
+
+  CHECK_DUMMY_SERVER();
+
+  if (!tls_dummy_host || !ma_is_ip_address(tls_dummy_host))
+  {
+    diag("Skipping IP hostname check: tls_dummy_host (%s) is not an IP",
+         tls_dummy_host ? tls_dummy_host : "NULL");
+    return SKIP;
+  }
+
+  /* 1. Positive case: Certificate SAN matches tls_dummy_host IP */
+  snprintf(dummy_options, sizeof(dummy_options),
+           "CMD:create_new=True SAN='IP.1:%s'", tls_dummy_host);
+  if (set_tls_dummy_options(dummy_options))
+  {
+    diag("Error when setting TLS options for valid IP SAN");
+    return FAIL;
+  }
+
+  mysql= mysql_init(NULL);
+  /* Setting ssl_ca forces strict hostname/IP check even on 127.0.0.1 */
+  mysql_ssl_set(mysql, NULL, NULL, "./selfsigned.pem", NULL, NULL);
+  set_verify(mysql, 1);
+  mysql_optionsv(mysql, MARIADB_OPT_TLS_VERIFICATION_CALLBACK, tls_abort_after_handshake);
+
+  (void)my_test_connect(mysql, tls_dummy_host, "tlsuser", "foo", NULL,
+                        tls_dummy_port, NULL, 0, 0);
+
+  CHECK_NO_TLS_FLAG(mysql, MARIADB_TLS_VERIFY_HOST,
+                    "Expected hostname verification to pass for matching IP SAN");
+  mysql_close(mysql);
+
+  /* 2. Negative case: Certificate SAN has a different IP */
+  wrong_ip= (strcmp(tls_dummy_host, "127.0.0.1") == 0) ? "127.0.0.2" : "127.0.0.1";
+  snprintf(dummy_options, sizeof(dummy_options),
+           "CMD:create_new=True SAN='IP.1:%s'", wrong_ip);
+  if (set_tls_dummy_options(dummy_options))
+  {
+    diag("Error when setting TLS options for mismatched IP SAN");
+    return FAIL;
+  }
+
+  mysql= mysql_init(NULL);
+  mysql_ssl_set(mysql, NULL, NULL, "./selfsigned.pem", NULL, NULL);
+  set_verify(mysql, 1);
+  mysql_optionsv(mysql, MARIADB_OPT_TLS_VERIFICATION_CALLBACK, tls_abort_after_handshake);
+
+  (void)my_test_connect(mysql, tls_dummy_host, "tlsuser", "foo", NULL,
+                        tls_dummy_port, NULL, 0, 0);
+
+  CHECK_TLS_FLAGS(mysql, MARIADB_TLS_VERIFY_HOST,
+                  "Expected MARIADB_TLS_VERIFY_HOST error flag on mismatched IP SAN");
+  mysql_close(mysql);
+
+  return OK;
+}
+
+static int test_hostname_check_dns(MYSQL *my __attribute__((unused)))
+{
+  MYSQL *mysql;
+  char dummy_options[256];
+  unsigned int status= 0;
+
+  CHECK_DUMMY_SERVER();
+
+  if (!tls_dummy_host || ma_is_ip_address(tls_dummy_host))
+  {
+    diag("Skipping DNS hostname check: tls_dummy_host (%s) is an IP address",
+         tls_dummy_host ? tls_dummy_host : "NULL");
+    return SKIP;
+  }
+
+  /* 1. Positive case: Certificate CN matches tls_dummy_host (no broken SAN prefix) */
+  snprintf(dummy_options, sizeof(dummy_options),
+           "CMD:create_new=True commonName='%s' SAN='DNS:%s'",
+           tls_dummy_host, tls_dummy_host);
+  if (set_tls_dummy_options(dummy_options))
+  {
+    diag("Error when setting TLS options for valid DNS");
+    return FAIL;
+  }
+
+  mysql= mysql_init(NULL);
+  mysql_ssl_set(mysql, NULL, NULL, "./selfsigned.pem", NULL, NULL);
+  set_verify(mysql, 1);
+  mysql_optionsv(mysql, MARIADB_OPT_TLS_VERIFICATION_CALLBACK, tls_abort_after_handshake);
+
+  (void)my_test_connect(mysql, tls_dummy_host, "tlsuser", "foo", NULL,
+                        tls_dummy_port, NULL, 0, 0);
+
+  mariadb_get_infov(mysql, MARIADB_TLS_VERIFY_STATUS, &status);
+  diag("valid DNS tls_flags: %u", status);
+  FAIL_IF(status & MARIADB_TLS_VERIFY_HOST,
+          "Expected hostname verification to pass for matching DNS hostname");
+  mysql_close(mysql);
+
+  /* 2. Negative case: Certificate CN and SAN do not match tls_dummy_host */
+  if (set_tls_dummy_options("CMD:create_new=True commonName='wrong.mariadb.test' SAN='DNS:wrong.mariadb.test'"))
+  {
+    diag("Error when setting TLS options for mismatched DNS");
+    return FAIL;
+  }
+
+  mysql= mysql_init(NULL);
+  mysql_ssl_set(mysql, NULL, NULL, "./selfsigned.pem", NULL, NULL);
+  set_verify(mysql, 1);
+  mysql_optionsv(mysql, MARIADB_OPT_TLS_VERIFICATION_CALLBACK, tls_abort_after_handshake);
+
+  (void)my_test_connect(mysql, tls_dummy_host, "tlsuser", "foo", NULL,
+                        tls_dummy_port, NULL, 0, 0);
+
+  CHECK_TLS_FLAGS(mysql, MARIADB_TLS_VERIFY_HOST,
+                  "Expected MARIADB_TLS_VERIFY_HOST error flag on mismatched DNS hostname");
+  mysql_close(mysql);
+
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
   /* Don't add test above, test_init needs to be run first */
   {"test_conc795", test_conc795, TEST_CONNECTION_NEW, 0, NULL, NULL},
@@ -1241,6 +1383,8 @@ struct my_tests_st my_tests[] = {
   {"test_tls_openssl_err2", test_tls_openssl_err2, TEST_CONNECTION_NEW, 0, NULL, NULL},
 #endif
   {"test_tls_verify_critical_ext", test_tls_verify_critical_ext, TEST_CONNECTION_NEW, 0, NULL, NULL},
+  {"test_hostname_check_ip", test_hostname_check_ip, TEST_CONNECTION_NEW, 0, NULL, NULL},
+  {"test_hostname_check_dns", test_hostname_check_dns, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"stop_tls_server", stop_tls_server, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {NULL, NULL, 0, 0, NULL, 0}
 };

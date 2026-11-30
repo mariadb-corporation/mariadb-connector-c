@@ -39,11 +39,6 @@
 #include <openssl/applink.c>
 #endif
 
-#if OPENSSL_VERSION_NUMBER >= 0x10002000L && !defined(LIBRESSL_VERSION_NUMBER)
-#include <openssl/x509v3.h>
-#define HAVE_OPENSSL_CHECK_HOST 1
-#endif
-
 #if OPENSSL_VERSION_NUMBER >= 0x10100000L && !defined(LIBRESSL_VERSION_NUMBER)
 #define HAVE_OPENSSL_1_1_API
 #endif
@@ -521,8 +516,8 @@ static int ma_tls_set_certs(MYSQL *mysql, SSL_CTX *ctx)
   /* verify key */
   if (certfile && SSL_CTX_check_private_key(ctx) != 1)
     goto error;
-  
-  SSL_CTX_set_verify(ctx, (mysql->options.ssl_ca || mysql->options.ssl_capath) ? 
+
+  SSL_CTX_set_verify(ctx, (mysql->options.ssl_ca || mysql->options.ssl_capath) ?
                      SSL_VERIFY_PEER : SSL_VERIFY_NONE, NULL);
   return 0;
 
@@ -678,6 +673,27 @@ my_bool ma_tls_connect(MARIADB_TLS *ctls)
   /* CONC-732: Always set verification callback to avoid OpenSSL output */
   SSL_set_verify(ssl, SSL_VERIFY_PEER, ma_verification_callback);
 
+  if (mysql->host && mysql->host[0])
+  {
+    X509_VERIFY_PARAM *param= SSL_get0_param(ssl);
+
+    if (!param)
+    {
+      ma_tls_set_error(mysql);
+      return 1;
+    }
+
+    X509_VERIFY_PARAM_set_hostflags(param, 0);
+
+    if (!(ma_is_ip_address(mysql->host) ?
+       X509_VERIFY_PARAM_set1_ip_asc(param, mysql->host) :
+       X509_VERIFY_PARAM_set1_host(param, mysql->host, 0)))
+    {
+      ma_tls_set_error(mysql);
+      return 1;
+    }
+  }
+
   /* The BIO blocks (poll() in sync, fiber yield in async), so SSL_connect()
      normally completes in one shot. The loop is kept defensive: should the
      BIO ever report WANT_READ/WANT_WRITE, wait the requested direction
@@ -815,6 +831,9 @@ static int ma_verification_callback(int preverify_ok __attribute__((unused)), X5
          x509_err == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY ||
          x509_err == X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE))
       verify_status= MARIADB_TLS_VERIFY_TRUST;
+    else if (x509_err == X509_V_ERR_HOSTNAME_MISMATCH ||
+             x509_err == X509_V_ERR_IP_ADDRESS_MISMATCH)
+      verify_status= MARIADB_TLS_VERIFY_HOST;
     else if (x509_err == X509_V_ERR_CERT_REVOKED)
       verify_status= MARIADB_TLS_VERIFY_REVOKED;
     else if (x509_err == X509_V_ERR_CERT_NOT_YET_VALID ||
@@ -840,23 +859,14 @@ static int ma_verification_callback(int preverify_ok __attribute__((unused)), X5
 
 int ma_tls_verify_server_cert(MARIADB_TLS *ctls, unsigned int verify_flags)
 {
-  X509 *cert= NULL;
   MYSQL *mysql;
   SSL *ssl;
-  MARIADB_PVIO *pvio;
-#if !defined(HAVE_OPENSSL_CHECK_HOST)
-  X509_NAME *x509sn;
-  int cn_pos;
-  X509_NAME_ENTRY *cn_entry;
-  ASN1_STRING *cn_asn1;
-  const char *cn_str;
-#endif
+
   if (!ctls || !ctls->ssl)
     return 1;
   ssl= (SSL *)ctls->ssl;
 
   mysql= (MYSQL *)SSL_get_app_data(ssl);
-  pvio= mysql->net.pvio;
 
   if ((mysql->net.tls_verify_status > MARIADB_TLS_VERIFY_FINGERPRINT) ||
       (mysql->net.tls_verify_status & verify_flags))
@@ -864,74 +874,7 @@ int ma_tls_verify_server_cert(MARIADB_TLS *ctls, unsigned int verify_flags)
     return MARIADB_TLS_VERIFY_ERROR;
   }
 
-  if (verify_flags & MARIADB_TLS_VERIFY_HOST)
-  {
-    if (!mysql->host)
-    {
-      pvio->set_error(mysql, CR_SSL_CONNECTION_ERROR, SQLSTATE_UNKNOWN,
-                      ER(CR_SSL_CONNECTION_ERROR), "Invalid (empty) hostname");
-      mysql->net.tls_verify_status|= MARIADB_TLS_VERIFY_HOST;
-      return MARIADB_TLS_VERIFY_ERROR;
-    }
-
-    if (!(cert= SSL_get_peer_certificate(ssl)))
-    {
-      pvio->set_error(mysql, CR_SSL_CONNECTION_ERROR, SQLSTATE_UNKNOWN,
-                      ER(CR_SSL_CONNECTION_ERROR), "Unable to get server certificate");
-      mysql->net.tls_verify_status|= MARIADB_TLS_VERIFY_UNKNOWN;
-      return MARIADB_TLS_VERIFY_ERROR;
-    }
-
-  #ifdef HAVE_OPENSSL_CHECK_HOST
-    if (X509_check_host(cert, mysql->host, strlen(mysql->host), 0, 0) != 1
-       && X509_check_ip_asc(cert, mysql->host, 0) != 1)
-    {
-      mysql->net.tls_verify_status|= MARIADB_TLS_VERIFY_HOST;
-      goto error;
-    }
-  #else
-    x509sn= X509_get_subject_name(cert);
-
-    if ((cn_pos= X509_NAME_get_index_by_NID(x509sn, NID_commonName, -1)) < 0)
-    {
-      mysql->net.tls_verify_status|= MARIADB_TLS_VERIFY_HOST;
-      goto error;
-    }
-
-    if (!(cn_entry= X509_NAME_get_entry(x509sn, cn_pos)))
-    {
-      mysql->net.tls_verify_status|= MARIADB_TLS_VERIFY_HOST;
-      goto error;
-    }
-
-    if (!(cn_asn1 = X509_NAME_ENTRY_get_data(cn_entry)))
-    {
-      mysql->net.tls_verify_status|= MARIADB_TLS_VERIFY_HOST;
-      goto error;
-    }
-
-    cn_str = (char *)ASN1_STRING_data(cn_asn1);
-
-    /* Make sure there is no embedded \0 in the CN */
-    if ((size_t)ASN1_STRING_length(cn_asn1) != strlen(cn_str))
-    {
-      mysql->net.tls_verify_status|= MARIADB_TLS_VERIFY_HOST;
-      goto error;
-    }
-
-    if (strcmp(cn_str, mysql->host))
-    {
-      mysql->net.tls_verify_status|= MARIADB_TLS_VERIFY_HOST;
-      goto error;
-    }
-  #endif
-    X509_free(cert);
-  }
   return 0;
-error:
-  X509_free(cert);
-
-  return 1;
 }
 
 const char *ma_tls_get_cipher(MARIADB_TLS *ctls)
