@@ -84,6 +84,10 @@
 #define CRYPTO_THREADID_get_callback CRYPTO_get_id_callback
 #endif
 
+#ifndef SSL_OP_IGNORE_UNEXPECTED_EOF
+#define SSL_OP_IGNORE_UNEXPECTED_EOF 0
+#endif
+
 #ifndef HAVE_OPENSSL_DEFAULT
 #include <memory.h>
 #define ma_malloc(A,B) malloc((A))
@@ -254,7 +258,7 @@ static long ma_tls_version_options(const char *version)
 #endif
 
   if (protocol_options != disable_all_protocols)
-    return protocol_options;
+    return protocol_options | SSL_OP_IGNORE_UNEXPECTED_EOF;
   return 0;
 }
 
@@ -594,7 +598,8 @@ void *ma_tls_init(MYSQL *mysql, MARIADB_TLS *ctls)
 {
   SSL *ssl= NULL;
   SSL_CTX *ctx= NULL;
-  long default_options= SSL_OP_ALL |
+  long default_options= SSL_OP_IGNORE_UNEXPECTED_EOF |
+                        SSL_OP_ALL |
                         SSL_OP_NO_SSLv2 |
                         SSL_OP_NO_SSLv3 |
                         SSL_OP_NO_TLSv1;
