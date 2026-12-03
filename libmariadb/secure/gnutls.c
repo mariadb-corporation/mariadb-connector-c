@@ -1,5 +1,5 @@
 /************************************************************************************
-  Copyright (C) 2014 MariaDB Corporation AB
+  Copyright (C) 2014, 2026 MariaDB plc
 
   This library is free software; you can redistribute it and/or
   modify it under the terms of the GNU Library General Public
@@ -1016,11 +1016,9 @@ void ma_tls_end()
 {
   if (ma_tls_initialized)
   {
-    pthread_mutex_lock(&LOCK_gnutls_config);
     if (mariadb_deinitialize_ssl)
       gnutls_global_deinit();
     ma_tls_initialized= FALSE;
-    pthread_mutex_unlock(&LOCK_gnutls_config);
     pthread_mutex_destroy(&LOCK_gnutls_config);
   }
   return;
@@ -1181,7 +1179,61 @@ error:
   return ssl_error;
 }
 
-void *ma_tls_init(MYSQL *mysql)
+/****** Session resumption support ******/
+
+struct ssl_session_st
+{
+  gnutls_datum_t data;
+};
+
+void ma_tls_session_free(SSL_SESSION *session)
+{
+  if (session)
+    gnutls_free(session->data.data);
+  free(session);
+}
+
+my_bool ma_tls_early_data_accepted(MARIADB_TLS *ctls)
+{
+  return ctls->early_data &&
+         (gnutls_session_get_flags((gnutls_session_t)ctls->ssl) &
+          GNUTLS_SFLAGS_EARLY_DATA) != 0;
+}
+
+static void ma_tls_session_keep(MARIADB_TLS *ctls, gnutls_session_t ssl)
+{
+  SSL_SESSION *session;
+
+  if (!(session= (SSL_SESSION *)calloc(1, sizeof(SSL_SESSION))))
+    return;
+
+  /* GnuTLS sessions do not expire, use LONG_MAX */
+  if (gnutls_session_get_data2(ssl, &session->data) < 0 ||
+      ma_tls_session_received(ctls, session, LONG_MAX))
+    ma_tls_session_free(session);
+}
+
+/*
+  A TLS 1.3 ticket arrives after the handshake, so it is taken from a
+  handshake hook rather than after gnutls_handshake() returns. Older
+  protocols are handled in ma_tls_connect().
+*/
+static int ma_tls_new_session_hook(gnutls_session_t ssl,
+                                   unsigned int htype __attribute__((unused)),
+                                   unsigned when __attribute__((unused)),
+                                   unsigned int incoming __attribute__((unused)),
+                                   const gnutls_datum_t *msg __attribute__((unused)))
+{
+  MYSQL *mysql= (MYSQL *)gnutls_session_get_ptr(ssl);
+
+  if (mysql && mysql->net.pvio && mysql->net.pvio->ctls &&
+      gnutls_protocol_get_version(ssl) >= GNUTLS_TLS1_3)
+    ma_tls_session_keep(mysql->net.pvio->ctls, ssl);
+
+  return 0;
+}
+
+void *ma_tls_init(MYSQL *mysql, MARIADB_TLS *ctls __attribute__((unused)))
 {
   gnutls_session_t ssl= NULL;
   gnutls_certificate_credentials_t ctx;
@@ -1199,6 +1251,8 @@ void *ma_tls_init(MYSQL *mysql)
     goto error;
 
   gnutls_session_set_ptr(ssl, (void *)mysql);
+  gnutls_handshake_set_hook_function(ssl, GNUTLS_HANDSHAKE_NEW_SESSION_TICKET,
+                                     GNUTLS_HOOK_POST, ma_tls_new_session_hook);
   /*
   gnutls_certificate_set_retrieve_function2(GNUTLS_xcred, client_cert_callback);
  */
@@ -1263,8 +1317,10 @@ static int ma_tls_pull_timeout(gnutls_transport_ptr_t ptr, unsigned int ms)
 my_bool ma_tls_connect(MARIADB_TLS *ctls)
 {
   gnutls_session_t ssl = (gnutls_session_t)ctls->ssl;
+  SSL_SESSION *session;
   MYSQL *mysql= (MYSQL *)gnutls_session_get_ptr(ssl);
   MARIADB_PVIO *pvio;
+  size_t no_early_data;
   int ret;
 
   if (!mysql)
@@ -1280,6 +1336,33 @@ my_bool ma_tls_connect(MARIADB_TLS *ctls)
   gnutls_transport_set_pull_function(ssl, ma_tls_pull);
   gnutls_transport_set_pull_timeout_function(ssl, ma_tls_pull_timeout);
   gnutls_handshake_set_timeout(ssl, pvio->timeout[PVIO_CONNECT_TIMEOUT]);
+
+  /*
+    A session starts with GnuTLS' own early data limit and a resumption
+    ticket lowers it to what the server granted - a ticket that grants none
+    leaves the default in place. Remember the default to tell the two apart.
+  */
+  no_early_data= gnutls_record_get_max_early_data_size(ssl);
+
+  if ((session= ma_tls_session_cache_get(ctls)))
+  {
+    gnutls_session_set_data(ssl, session->data.data, session->data.size);
+    ma_tls_session_free(session);
+  }
+  else
+    ctls->early_data= NULL;   /* nothing to resume, so no early data either */
+
+  /* Queue the packet as TLS 1.3 early data, it goes out with the
+     ClientHello. Declining it when the server granted exactly the default
+     only costs a round trip, sending it uninvited breaks the connection. */
+  if (ctls->early_data)
+  {
+    size_t allowed= gnutls_record_get_max_early_data_size(ssl);
+    if (allowed == no_early_data || allowed < ctls->early_data_len ||
+        gnutls_record_send_early_data(ssl, ctls->early_data,
+                                      ctls->early_data_len) < 0)
+      ctls->early_data= NULL;
+  }
 
   /* The pull/push callbacks block (poll() in sync, fiber yield in async), so
      gnutls_handshake() normally completes without GNUTLS_E_AGAIN. The loop is
@@ -1305,6 +1388,11 @@ my_bool ma_tls_connect(MARIADB_TLS *ctls)
     ma_tls_close(ctls);
     return 1;
   }
+  /* TLS < 1.3: sessions are ready, cache them.
+     TLS >= 1.3: see ma_tls_new_session_hook() */
+  if (gnutls_protocol_get_version(ssl) < GNUTLS_TLS1_3)
+    ma_tls_session_keep(ctls, ssl);
+
   ctls->ssl= (void *)ssl;
 
   return 0;
