@@ -410,6 +410,7 @@ void ma_pvio_close(MARIADB_PVIO *pvio)
     {
       ma_pvio_tls_close(pvio->ctls);
       free(pvio->ctls);
+      pvio->ctls= NULL;
     }
 #endif
     if (pvio && pvio->methods->close)

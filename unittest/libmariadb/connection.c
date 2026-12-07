@@ -2611,7 +2611,8 @@ static int test_conc897(MYSQL *unused __attribute__((unused)))
     mysql_options(mysql, MYSQL_READ_DEFAULT_GROUP, "client");
 
     /* Options are read before the socket is opened. The connect is expected to
-       fail (nothing listens on port 1); CLIENT_REMEMBER_OPTIONS keeps them. */
+       fail, unless server listens on port 1 - CLIENT_REMEMBER_OPTIONS keeps options
+       so we can check them afterwards. */
     if (mysql_real_connect(mysql, "127.0.0.1", NULL, NULL, NULL, 1, NULL,
                            CLIENT_REMEMBER_OPTIONS))
     {
@@ -2640,6 +2641,106 @@ static int test_conc897(MYSQL *unused __attribute__((unused)))
   return OK;
 }
 
+struct infile_case {
+  const char *line;      /* line under test, written verbatim */
+  unsigned int preset;   /* value set by the preceding line */
+  unsigned int expected; /* 1: CLIENT_LOCAL_FILES set, 0: cleared */
+  const char *comment;
+};
+
+static const struct infile_case infile_cases[]= {
+  /* off: the bug. With the 1-byte val_bool these depended on stack garbage */
+  {"local-infile=0\n",        1, 0, "=0"},
+  {"local-infile = 0\n",      1, 0, "spaces around ="},
+  {"local-infile=\"0\"\n",    1, 0, "quoted"},
+  {"local-infile=0   \n",     1, 0, "trailing spaces"},
+  {"local-infile=0\r\n",      1, 0, "CRLF"},
+  {"local-infile=0",          1, 0, "last line, no newline"},
+  {"local_infile=0\n",        1, 0, "underscore spelling"},
+
+  /* on */
+  {"local-infile=1\n",        0, 1, "=1"},
+  {"local-infile=2\n",        0, 1, "=2 (auto mode) must stay on"},
+  {"local-infile=1\r\n",      0, 1, "=1 CRLF"},
+
+  /* not recognized as true: must fail closed (option off) */
+  {"local-infile=ONN\n",      1, 0, "garbage -> off"},
+  {"local-infile\n",          1, 0, "bare option -> off (val_int stays 0)"},
+  {"local-infile=\n",         1, 0, "empty value -> off"},
+  {NULL, 0, 0, NULL}
+};
+
+static int write_infile_conf(const struct infile_case *c)
+{
+  FILE *f= fopen(CONF_FILE, "wb");
+  if (!f)
+    return 1;
+  fputs("[client]\n", f);
+  fprintf(f, "local-infile=%u\n", c->preset);
+  fputs(c->line, f);
+  fclose(f);
+  return 0;
+}
+
+/* Best effort: fill the stack with non-zero bytes so that an overread of a
+   1-byte local in a deeper frame is likely to see garbage without ASan. */
+static void __attribute__((noinline)) dirty_stack(void)
+{
+  volatile unsigned char buf[16384];
+  size_t i;
+  for (i= 0; i < sizeof(buf); i++)
+    buf[i]= 0xFF;
+}
+
+static int test_conc895(MYSQL *unused __attribute__((unused)))
+{
+  int i, failed= 0;
+  unsigned int timeout= 1;
+
+  for (i= 0; infile_cases[i].line; i++)
+  {
+    MYSQL *mysql= mysql_init(NULL);
+    unsigned int val= 0xDEADBEEF;
+
+    FAIL_IF(!mysql, "mysql_init failed");
+    FAIL_IF(write_infile_conf(&infile_cases[i]), "cannot write option file");
+
+    mysql_options(mysql, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_READ_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_WRITE_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_READ_DEFAULT_FILE, CONF_FILE);
+    mysql_options(mysql, MYSQL_READ_DEFAULT_GROUP, "client");
+
+    dirty_stack();
+
+    if (mysql_real_connect(mysql, "127.0.0.1", NULL, NULL, NULL, 1, NULL,
+                           CLIENT_REMEMBER_OPTIONS))
+    {
+      diag("case %d (%s): unexpected successful connect", i, infile_cases[i].comment);
+      mysql_close(mysql);
+      return FAIL;
+    }
+
+    if (mysql_get_optionv(mysql, MYSQL_OPT_LOCAL_INFILE, &val))
+    {
+      diag("case %d (%s): mysql_get_optionv failed", i, infile_cases[i].comment);
+      failed++;
+    }
+    else if (val != infile_cases[i].expected)
+    {
+      diag("case %d (%s): line [%s] preset %u: expected %u, got %u",
+           i, infile_cases[i].comment, infile_cases[i].line,
+           infile_cases[i].preset, infile_cases[i].expected, val);
+      failed++;
+    }
+    mysql_close(mysql);
+  }
+  remove(CONF_FILE);
+
+  FAIL_IF(failed, "local-infile option file parsing failed");
+  return OK;
+}
+
 
 struct my_tests_st my_tests[] = {
 #ifdef WIN32
@@ -2649,6 +2750,7 @@ struct my_tests_st my_tests[] = {
 #ifdef HAVE_test_conc748
   {"test_conc748", test_conc748, TEST_CONNECTION_NONE, 0, NULL, NULL},
 #endif
+  {"test_conc895", test_conc895, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_conc897", test_conc897, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_conc505", test_conc505, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_conc632", test_conc632, TEST_CONNECTION_NONE, 0, NULL, NULL},
