@@ -2526,6 +2526,121 @@ static int test_conc760(MYSQL *my)
 }
 #endif
 
+#define CONF_FILE "./conc897_test.cnf"
+
+struct bool_case {
+  const char *line;      /* line under test, written verbatim (incl. line ending) */
+  int preset;            /* value set by the preceding line */
+  int expected;          /* value expected after the line under test */
+  const char *comment;
+};
+
+static const struct bool_case cases[]= {
+  /* true values */
+  {"ssl-verify-server-cert=1\n",        0, 1, "=1"},
+  {"ssl-verify-server-cert=2\n",        0, 1, "non-zero int"},
+  {"ssl-verify-server-cert=256\n",      0, 1, "no truncation to my_bool"},
+  {"ssl-verify-server-cert=ON\n",       0, 1, "=ON (CONC-897)"},
+  {"ssl-verify-server-cert=on\n",       0, 1, "=on"},
+  {"ssl-verify-server-cert=TRUE\n",     0, 1, "=TRUE"},
+  {"ssl-verify-server-cert=True\n",     0, 1, "mixed case"},
+  {"ssl_verify_server_cert=ON\n",       0, 1, "underscore spelling"},
+  {"ssl-verify-server-cert = ON\n",     0, 1, "spaces around ="},
+  {"ssl-verify-server-cert=\"ON\"\n",   0, 1, "quoted value"},
+  {"ssl-verify-server-cert=ON   \n",    0, 1, "trailing spaces"},
+  {"ssl-verify-server-cert=ON\r\n",     0, 1, "CRLF line ending"},
+  {"ssl-verify-server-cert=ON",         0, 1, "last line, no newline"},
+  {"ssl-verify-server-cert=",           0, 1, "= no value"},
+
+  /* false values */
+  {"ssl-verify-server-cert=0\n",        1, 0, "=0"},
+  {"ssl-verify-server-cert=OFF\n",      1, 0, "=OFF"},
+  {"ssl-verify-server-cert=off\n",      1, 0, "=off"},
+  {"ssl-verify-server-cert=FALSE\n",    1, 0, "=FALSE"},
+  {"ssl-verify-server-cert=OFF\r\n",    1, 0, "OFF with CRLF"},
+
+  /* bare option (no '=') means true */
+  {"ssl-verify-server-cert\n",          0, 1, "bare, hyphens"},
+  {"ssl_verify_server_cert\n",          0, 1, "bare, underscores"},
+  {"ssl-verify-server-cert",            0, 1, "bare, last line, no newline"},
+  {"ssl-verify-server-cert   \n",       0, 1, "bare, trailing spaces"},
+  {"ssl-verify-server-cert\r\n",        0, 1, "bare, CRLF"},
+
+  /* empty value: treated as true by ma_parse_bool() */
+  {"ssl-verify-server-cert=\n",         0, 1, "empty value"},
+  {"ssl-verify-server-cert=\"\"\n",     0, 1, "empty quoted value"},
+
+  /* unrecognized values must leave the option unchanged, never reset it */
+  {"ssl-verify-server-cert=ONN\n",      1, 1, "typo keeps preset 1"},
+  {"ssl-verify-server-cert=ONN\n",      0, 0, "typo keeps preset 0"},
+  {"ssl-verify-server-cert=1abc\n",     0, 0, "trailing garbage"},
+  {"ssl-verify-server-cert=maybe\n",    1, 1, "garbage keeps preset 1"},
+  {NULL, 0, 0, NULL}
+};
+
+static int write_conf(const struct bool_case *c)
+{
+  FILE *f= fopen(CONF_FILE, "wb");            /* binary: keep \r\n as written */
+  if (!f)
+    return 1;
+  fputs("[client]\n", f);
+  fprintf(f, "ssl-verify-server-cert=%d\n", c->preset);
+  fputs(c->line, f);
+  fclose(f);
+  return 0;
+}
+
+static int test_conc897(MYSQL *unused __attribute__((unused)))
+{
+  int i, failed= 0;
+  unsigned int timeout= 1;
+
+
+  for (i= 0; cases[i].line; i++)
+  {
+    MYSQL *mysql= mysql_init(NULL);
+    my_bool val= (my_bool)-1;
+
+    FAIL_IF(!mysql, "mysql_init failed");
+    FAIL_IF(write_conf(&cases[i]), "cannot write option file");
+
+    mysql_options(mysql, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_READ_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_WRITE_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_READ_DEFAULT_FILE, CONF_FILE);
+    mysql_options(mysql, MYSQL_READ_DEFAULT_GROUP, "client");
+
+    /* Options are read before the socket is opened. The connect is expected to
+       fail (nothing listens on port 1); CLIENT_REMEMBER_OPTIONS keeps them. */
+    if (mysql_real_connect(mysql, "127.0.0.1", NULL, NULL, NULL, 1, NULL,
+                           CLIENT_REMEMBER_OPTIONS))
+    {
+      diag("case %d (%s): unexpected successful connect", i, cases[i].comment);
+      mysql_close(mysql);
+      return FAIL;
+    }
+
+    if (mysql_get_optionv(mysql, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &val))
+    {
+      diag("case %d (%s): mysql_get_optionv failed", i, cases[i].comment);
+      failed++;
+    }
+    else if ((int)val != cases[i].expected)
+    {
+      diag("case %d (%s): line [%s] preset %d: expected %d, got %d",
+           i, cases[i].comment, cases[i].line, cases[i].preset,
+           cases[i].expected, (int)val);
+      failed++;
+    }
+    mysql_close(mysql);
+  }
+  remove(CONF_FILE);
+
+  FAIL_IF(failed, "boolean option file parsing failed");
+  return OK;
+}
+
+
 struct my_tests_st my_tests[] = {
 #ifdef WIN32
   {"test_conc760", test_conc760, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
@@ -2534,6 +2649,7 @@ struct my_tests_st my_tests[] = {
 #ifdef HAVE_test_conc748
   {"test_conc748", test_conc748, TEST_CONNECTION_NONE, 0, NULL, NULL},
 #endif
+  {"test_conc897", test_conc897, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_conc505", test_conc505, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_conc632", test_conc632, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_status_callback", test_status_callback, TEST_CONNECTION_NONE, 0, NULL, NULL},

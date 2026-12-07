@@ -872,6 +872,41 @@ static my_bool options_add_initcommand(struct st_mysql_options *options,
   return 0;
 }
 
+/* Parse a boolean option-file value.
+   the value may be specified as 1 or ON, TRUE to enable the option, or as 0 or OFF, FALSE to disable the option.
+   No value means also true
+   Returns 0 and sets *result on success, 1 if the value is not recognized. */
+static int ma_parse_bool(const char *value, my_bool *result)
+{
+  char *endptr;
+  long n;
+
+  if (!value || !*value)
+  {
+    *result= 1;
+    return 0;
+  }
+
+  n= strtol(value, &endptr, 10);
+  if (endptr != value && !*endptr)
+  {
+    *result= (n != 0);
+    return 0;
+  }
+
+  if (!strcasecmp(value, "on") || !strcasecmp(value, "true")) {
+    *result= 1;
+    return 0;
+  }
+
+  if (!strcasecmp(value, "off") || !strcasecmp(value, "false"))
+  {
+    *result= 0;
+    return 0;
+  }
+  return 1;
+}
+
 my_bool _mariadb_set_conf_option(MYSQL *mysql, const char *config_option, const char *config_value)
 {
     if (config_option)
@@ -906,8 +941,11 @@ my_bool _mariadb_set_conf_option(MYSQL *mysql, const char *config_option, const 
                 }
                 case MARIADB_OPTION_BOOL:
                     val_bool = 0;
-                    if (config_value)
-                        val_bool = atoi(config_value);
+                    if (ma_parse_bool(config_value, &val_bool))
+                    {
+                      free(mutable_option);
+                      return 1;
+                    }
                     option_val = &val_bool;
                     break;
                 case MARIADB_OPTION_INT:

@@ -229,15 +229,18 @@ static my_bool _mariadb_read_options_from_file(MYSQL *mysql,
     }
     if (!read_values)
       continue;
+
     if (!(end=value=strchr(ptr,'=')))
-    {
       end=strchr(ptr, '\0');				/* Option without argument */
-      set_option(mysql, ptr, NULL);
-    }
+
     if (!key)
       key= ptr;
+
     for ( ; isspace(end[-1]) ; end--) ;
     *end= 0;
+
+    if (!value)
+      set_option(mysql, key, NULL);
     if (value)
     {
       /* Remove pre- and end space */
