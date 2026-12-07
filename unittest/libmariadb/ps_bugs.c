@@ -6261,8 +6261,6 @@ static int test_conc894_0(MYSQL *mysql)
 {
   int i;
 
-  SKIP_MYSQL(mysql);          /* FLOAT/DOUBLE (M,D) ZEROFILL: MariaDB behaviour */
-
   for (i= 0; zf_cases[i].type; i++)
   {
     char q[256], text_val[64], buf[64];
@@ -6338,8 +6336,6 @@ static int test_conc894_1(MYSQL *mysql)
   MYSQL_BIND bind;
   int rc;
 
-  SKIP_MYSQL(mysql);
-
   FAIL_IF(mysql_query(mysql, "DROP TABLE IF EXISTS t_conc894"), mysql_error(mysql));
   FAIL_IF(mysql_query(mysql, "CREATE TABLE t_conc894 (a INT PRIMARY KEY, "
                              "d DOUBLE(5,2) ZEROFILL)"), mysql_error(mysql));
@@ -6385,8 +6381,6 @@ static int test_conc894_2(MYSQL *mysql)
   MYSQL_BIND bind;
   int rc;
 
-  SKIP_MYSQL(mysql);
-
   FAIL_IF(mysql_query(mysql, "DROP TABLE IF EXISTS t_conc894"), mysql_error(mysql));
   FAIL_IF(mysql_query(mysql, "CREATE TABLE t_conc894 (d DOUBLE(5,2) ZEROFILL)"),
           mysql_error(mysql));
@@ -6415,7 +6409,186 @@ static int test_conc894_2(MYSQL *mysql)
   return OK;
 }
 
+/* CONC-XXX: an unsigned value >= 2^63 fetched into a TINY, SHORT or LONG
+   buffer arrives as a negative longlong and was accepted by the signed
+   range check, without truncation error */
+
+struct int_case {
+  const char *coltype;
+  const char *value;
+  enum enum_field_types btype;   /* buffer type */
+  my_bool bunsigned;             /* buffer is unsigned */
+  int trunc;                     /* 1: expect MYSQL_DATA_TRUNCATED and error flag */
+  long long expected;            /* checked only if trunc == 0 */
+  const char *comment;
+};
+
+static const struct int_case int_cases[]= {
+  /* THE BUG: signed reinterpretation of the value is inside the target range */
+  {"BIGINT UNSIGNED", "18446744073709551615",  MYSQL_TYPE_TINY,  0, 1, 0, "2^64-1 -> signed TINY"},
+  {"BIGINT UNSIGNED", "18446744073709551615",  MYSQL_TYPE_SHORT, 0, 1, 0, "2^64-1 -> signed SHORT"},
+  {"BIGINT UNSIGNED", "18446744073709551615",  MYSQL_TYPE_LONG,  0, 1, 0, "2^64-1 -> signed LONG"},
+  {"BIGINT UNSIGNED", "18446744073709551488",  MYSQL_TYPE_TINY,  0, 1, 0, "2^64-128 -> signed TINY (boundary)"},
+  {"BIGINT UNSIGNED", "18446744071562067968",  MYSQL_TYPE_LONG,  0, 1, 0, "2^64-2^31 -> signed LONG (boundary)"},
+
+  /* neighbours: these already worked */
+  {"BIGINT UNSIGNED", "18446744071562067967",  MYSQL_TYPE_LONG,  0, 1, 0, "2^64-2^31-1 -> signed LONG"},
+  {"BIGINT UNSIGNED", "9223372036854775808",   MYSQL_TYPE_LONG,  0, 1, 0, "2^63 -> signed LONG"},
+  {"BIGINT UNSIGNED", "18446744073709551615",  MYSQL_TYPE_TINY,  1, 1, 0, "2^64-1 -> unsigned TINY"},
+  {"BIGINT UNSIGNED", "18446744073709551615",  MYSQL_TYPE_LONG,  1, 1, 0, "2^64-1 -> unsigned LONG"},
+  {"BIGINT UNSIGNED", "18446744073709551615",  MYSQL_TYPE_LONGLONG, 0, 1, 0, "2^64-1 -> signed LONGLONG"},
+
+  /* values that fit must not be flagged */
+  {"BIGINT UNSIGNED", "18446744073709551615",  MYSQL_TYPE_LONGLONG, 1, 0, -1, "2^64-1 -> unsigned LONGLONG (same bits)"},
+  {"BIGINT UNSIGNED", "4294967295",            MYSQL_TYPE_LONG,  1, 0, 4294967295LL, "2^32-1 -> unsigned LONG"},
+  {"BIGINT UNSIGNED", "2147483647",            MYSQL_TYPE_LONG,  0, 0, 2147483647LL, "INT_MAX -> signed LONG"},
+  {"BIGINT UNSIGNED", "255",                   MYSQL_TYPE_TINY,  1, 0, 255, "255 -> unsigned TINY"},
+  {"BIGINT UNSIGNED", "0",                     MYSQL_TYPE_TINY,  0, 0, 0, "0 -> signed TINY"},
+
+  /* too big for the buffer, small enough for the source: already worked */
+  {"BIGINT UNSIGNED", "4294967295",            MYSQL_TYPE_LONG,  0, 1, 0, "2^32-1 -> signed LONG"},
+  {"BIGINT UNSIGNED", "255",                   MYSQL_TYPE_TINY,  0, 1, 0, "255 -> signed TINY"},
+
+  /* signed source columns */
+  {"BIGINT", "-1",           MYSQL_TYPE_TINY,  0, 0, -1, "-1 -> signed TINY"},
+  {"BIGINT", "-1",           MYSQL_TYPE_LONG,  0, 0, -1, "-1 -> signed LONG"},
+  {"BIGINT", "-2147483648",  MYSQL_TYPE_LONG,  0, 0, -2147483648LL, "INT_MIN -> signed LONG"},
+  {"BIGINT", "-2147483649",  MYSQL_TYPE_LONG,  0, 1, 0, "INT_MIN-1 -> signed LONG"},
+  {"BIGINT", "-1",           MYSQL_TYPE_LONG,  1, 1, 0, "-1 -> unsigned LONG (already worked)"},
+
+  /* smaller unsigned columns arrive as positive longlong: already worked */
+  {"INT UNSIGNED",      "4294967295", MYSQL_TYPE_LONG,  0, 1, 0, "INT UNSIGNED max -> signed LONG"},
+  {"SMALLINT UNSIGNED", "65535",      MYSQL_TYPE_SHORT, 0, 1, 0, "SMALLINT UNSIGNED max -> signed SHORT"},
+  {"TINYINT UNSIGNED",  "255",        MYSQL_TYPE_TINY,  0, 1, 0, "TINYINT UNSIGNED max -> signed TINY"},
+  {NULL, NULL, 0, 0, 0, 0, NULL}
+};
+
+/* read back what convert_from_long() wrote, independent of endianness */
+static long long decode_int(const void *buf, enum enum_field_types t, my_bool u)
+{
+  switch (t) {
+  case MYSQL_TYPE_TINY:
+    return u ? (long long)*(const unsigned char *)buf : (long long)*(const signed char *)buf;
+  case MYSQL_TYPE_SHORT: {
+    unsigned short v; memcpy(&v, buf, sizeof(v));
+    return u ? (long long)v : (long long)(short)v;
+  }
+  case MYSQL_TYPE_LONG: {
+    unsigned int v; memcpy(&v, buf, sizeof(v));
+    return u ? (long long)v : (long long)(int)v;
+  }
+  default: {
+    long long v; memcpy(&v, buf, sizeof(v));
+    return v;
+  }
+  }
+}
+
+static int test_conc892_0(MYSQL *mysql)
+{
+  int i, failed= 0;
+  my_bool on= 1;
+
+  mysql_options(mysql, MYSQL_REPORT_DATA_TRUNCATION, &on);
+
+  for (i= 0; int_cases[i].coltype; i++)
+  {
+    const struct int_case *c= &int_cases[i];
+    char q[128];
+    unsigned char buf[8];
+    my_bool err= 0;
+    MYSQL_STMT *stmt;
+    MYSQL_BIND bind;
+    int rc;
+    long long got;
+
+    FAIL_IF(mysql_query(mysql, "DROP TABLE IF EXISTS t_conc_ut"), mysql_error(mysql));
+    snprintf(q, sizeof(q), "CREATE TABLE t_conc_ut (a %s)", c->coltype);
+    FAIL_IF(mysql_query(mysql, q), mysql_error(mysql));
+    snprintf(q, sizeof(q), "INSERT INTO t_conc_ut VALUES (%s)", c->value);
+    FAIL_IF(mysql_query(mysql, q), mysql_error(mysql));
+
+    stmt= mysql_stmt_init(mysql);
+    FAIL_IF(!stmt, "mysql_stmt_init failed");
+    FAIL_IF(mysql_stmt_prepare(stmt, "SELECT a FROM t_conc_ut", -1) ||
+            mysql_stmt_execute(stmt), mysql_stmt_error(stmt));
+
+    memset(&bind, 0, sizeof(bind));
+    memset(buf, 0x5A, sizeof(buf));
+    bind.buffer_type= c->btype;
+    bind.buffer= buf;
+    bind.buffer_length= sizeof(buf);
+    bind.is_unsigned= c->bunsigned;
+    bind.error= &err;
+    FAIL_IF(mysql_stmt_bind_result(stmt, &bind), mysql_stmt_error(stmt));
+
+    rc= mysql_stmt_fetch(stmt);
+    got= decode_int(buf, c->btype, c->bunsigned);
+
+    if (c->trunc ? (rc != MYSQL_DATA_TRUNCATED || !err)
+                 : (rc != 0 || err || got != c->expected))
+    {
+      diag("case %d (%s): %s %s: rc=%d err=%d value=%lld, expected %s",
+           i, c->comment, c->coltype, c->value, rc, (int)err, got,
+           c->trunc ? "MYSQL_DATA_TRUNCATED and error flag"
+                    : "rc 0, no error flag and the exact value");
+      failed++;
+    }
+    mysql_stmt_close(stmt);
+  }
+  mysql_query(mysql, "DROP TABLE IF EXISTS t_conc_ut");
+  FAIL_IF(failed, "unsigned range check is wrong");
+  return OK;
+}
+
+/* The same value fetched as string and as double must be 2^64-1, not -1.
+   Not expected to fail today: guards the other branches of convert_from_long(). */
+static int test_conc892_1(MYSQL *mysql)
+{
+  char sbuf[64]= "";
+  unsigned long slen= 0;
+  double d= 0;
+  my_bool err_s= 0, err_d= 0;
+  MYSQL_STMT *stmt;
+  MYSQL_BIND bind[2];
+  int rc;
+
+  FAIL_IF(mysql_query(mysql, "DROP TABLE IF EXISTS t_conc_ut") ||
+          mysql_query(mysql, "CREATE TABLE t_conc_ut (a BIGINT UNSIGNED, b BIGINT UNSIGNED)") ||
+          mysql_query(mysql, "INSERT INTO t_conc_ut VALUES "
+                             "(18446744073709551615, 18446744073709551615)"),
+          mysql_error(mysql));
+
+  stmt= mysql_stmt_init(mysql);
+  FAIL_IF(!stmt, "mysql_stmt_init failed");
+  FAIL_IF(mysql_stmt_prepare(stmt, "SELECT a, b FROM t_conc_ut", -1) ||
+          mysql_stmt_execute(stmt), mysql_stmt_error(stmt));
+
+  memset(bind, 0, sizeof(bind));
+  bind[0].buffer_type= MYSQL_TYPE_STRING;
+  bind[0].buffer= sbuf;
+  bind[0].buffer_length= sizeof(sbuf);
+  bind[0].length= &slen;
+  bind[0].error= &err_s;
+  bind[1].buffer_type= MYSQL_TYPE_DOUBLE;
+  bind[1].buffer= &d;
+  bind[1].error= &err_d;
+  FAIL_IF(mysql_stmt_bind_result(stmt, bind), mysql_stmt_error(stmt));
+
+  rc= mysql_stmt_fetch(stmt);
+  diag("string '%.*s', double %g, rc %d", (int)slen, sbuf, d, rc);
+  /* 2^64-1 isn't exactly representable as double, so truncation is legitimate */
+  FAIL_IF(rc && rc != MYSQL_DATA_TRUNCATED, "fetch failed");
+  FAIL_IF(slen != 20 || memcmp(sbuf, "18446744073709551615", 20), "string value wrong");
+  FAIL_IF(d < 1.8e19, "double value is negative or too small");
+  mysql_stmt_close(stmt);
+  mysql_query(mysql, "DROP TABLE IF EXISTS t_conc_ut");
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
+  {"test_conc892_0", test_conc892_0, TEST_CONNECTION_NEW, 0, NULL, NULL},
+  {"test_conc892_1", test_conc892_1, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc894_0", test_conc894_0, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc894_1", test_conc894_1, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc894_2", test_conc894_2, TEST_CONNECTION_NEW, 0, NULL, NULL},
