@@ -6226,7 +6226,199 @@ static int test_conc821(MYSQL *mysql)
   return OK;
 }
 
+/* CONC-894: mysql_stmt_fetch() returns no value for FLOAT/DOUBLE ZEROFILL
+   columns when the formatted value is wider than the display width M */
+
+struct zf_case {
+  const char *type;      /* column definition */
+  const char *value;     /* value to insert */
+  const char *expected;  /* pinned binary-protocol result, NULL = same as text protocol */
+};
+
+static const struct zf_case zf_cases[]= {
+  /* shorter than M: padded with zeros (this always worked) */
+  {"DOUBLE(5,2) ZEROFILL",  "1.5",         "01.50"},
+  {"FLOAT(5,2) ZEROFILL",   "1.5",         "01.50"},
+  /* exactly M */
+  {"DOUBLE(5,2) ZEROFILL",  "99.99",       "99.99"},
+  /* wider than M: the bug */
+  {"DOUBLE(5,2) ZEROFILL",  "100.00",      "100.00"},
+  {"DOUBLE(5,2) ZEROFILL",  "999.99",      "999.99"},
+  {"DOUBLE(5,2) ZEROFILL",  "123.456",     NULL},
+  {"DOUBLE(8,2) ZEROFILL",  "999999.99",   "999999.99"},
+  {"FLOAT(5,2) ZEROFILL",   "999.99",      NULL},
+  {"FLOAT(8,2) ZEROFILL",   "1000000.00",  NULL},
+  /* controls: these always worked */
+  {"DOUBLE ZEROFILL",       "123456.789",  NULL},
+  {"FLOAT ZEROFILL",        "1234.5",      NULL},
+  {"DECIMAL(5,2) ZEROFILL", "999.99",      "999.99"},
+  {"INT(3) ZEROFILL",       "12345",       "12345"},
+  {"DOUBLE(5,2)",           "999.99",      "999.99"},
+  {NULL, NULL, NULL}
+};
+
+static int test_conc894_0(MYSQL *mysql)
+{
+  int i;
+
+  SKIP_MYSQL(mysql);          /* FLOAT/DOUBLE (M,D) ZEROFILL: MariaDB behaviour */
+
+  for (i= 0; zf_cases[i].type; i++)
+  {
+    char q[256], text_val[64], buf[64];
+    unsigned long len= 12345;            /* sentinel */
+    my_bool is_null= 0, err= 0;
+    MYSQL_STMT *stmt;
+    MYSQL_BIND bind;
+    MYSQL_RES *res;
+    MYSQL_ROW row;
+    const char *want;
+    int rc;
+
+    FAIL_IF(mysql_query(mysql, "DROP TABLE IF EXISTS t_conc894"), mysql_error(mysql));
+    snprintf(q, sizeof(q), "CREATE TABLE t_conc894 (d %s)", zf_cases[i].type);
+    FAIL_IF(mysql_query(mysql, q), mysql_error(mysql));
+    snprintf(q, sizeof(q), "INSERT INTO t_conc894 VALUES (%s)", zf_cases[i].value);
+    FAIL_IF(mysql_query(mysql, q), mysql_error(mysql));
+
+    /* reference value from the text protocol */
+    FAIL_IF(mysql_query(mysql, "SELECT d FROM t_conc894"), mysql_error(mysql));
+    res= mysql_store_result(mysql);
+    FAIL_IF(!res || !(row= mysql_fetch_row(res)), "text protocol fetch failed");
+    snprintf(text_val, sizeof(text_val), "%s", row[0]);
+    mysql_free_result(res);
+
+    want= zf_cases[i].expected ? zf_cases[i].expected : text_val;
+    if (zf_cases[i].expected && strcmp(zf_cases[i].expected, text_val))
+    {
+      diag("%s value %s: text protocol gives '%s', test expects '%s'",
+           zf_cases[i].type, zf_cases[i].value, text_val, zf_cases[i].expected);
+      return FAIL;
+    }
+
+    stmt= mysql_stmt_init(mysql);
+    FAIL_IF(!stmt, "mysql_stmt_init failed");
+    FAIL_IF(mysql_stmt_prepare(stmt, "SELECT d FROM t_conc894", -1) ||
+            mysql_stmt_execute(stmt), mysql_stmt_error(stmt));
+
+    memset(&bind, 0, sizeof(bind));
+    bind.buffer_type= MYSQL_TYPE_STRING;
+    bind.buffer= buf;
+    bind.buffer_length= sizeof(buf);
+    bind.length= &len;
+    bind.is_null= &is_null;
+    bind.error= &err;
+    FAIL_IF(mysql_stmt_bind_result(stmt, &bind), mysql_stmt_error(stmt));
+
+    memset(buf, '#', sizeof(buf));       /* marker: shows a skipped write */
+    rc= mysql_stmt_fetch(stmt);
+
+    if (rc != 0 || err || len != strlen(want) || memcmp(buf, want, len))
+    {
+      diag("%s value %s: rc=%d err=%d len=%lu buf='%.*s' expected='%s'",
+           zf_cases[i].type, zf_cases[i].value, rc, (int)err, len,
+           (int)(len < sizeof(buf) ? len : sizeof(buf)), buf, want);
+      mysql_stmt_close(stmt);
+      return FAIL;
+    }
+    mysql_stmt_close(stmt);
+  }
+  mysql_query(mysql, "DROP TABLE IF EXISTS t_conc894");
+  return OK;
+}
+
+/* The reporter's sequence: the second row used to keep the first row's buffer
+   and length, with fetch returning 0 */
+static int test_conc894_1(MYSQL *mysql)
+{
+  char buf[32];
+  unsigned long len= 0;
+  my_bool is_null= 0, err= 0;
+  MYSQL_STMT *stmt;
+  MYSQL_BIND bind;
+  int rc;
+
+  SKIP_MYSQL(mysql);
+
+  FAIL_IF(mysql_query(mysql, "DROP TABLE IF EXISTS t_conc894"), mysql_error(mysql));
+  FAIL_IF(mysql_query(mysql, "CREATE TABLE t_conc894 (a INT PRIMARY KEY, "
+                             "d DOUBLE(5,2) ZEROFILL)"), mysql_error(mysql));
+  FAIL_IF(mysql_query(mysql, "INSERT INTO t_conc894 VALUES (1, 1.5), (2, 999.99)"),
+          mysql_error(mysql));
+
+  stmt= mysql_stmt_init(mysql);
+  FAIL_IF(!stmt, "mysql_stmt_init failed");
+  FAIL_IF(mysql_stmt_prepare(stmt, "SELECT d FROM t_conc894 ORDER BY a", -1) ||
+          mysql_stmt_execute(stmt), mysql_stmt_error(stmt));
+
+  memset(&bind, 0, sizeof(bind));
+  bind.buffer_type= MYSQL_TYPE_STRING;
+  bind.buffer= buf;
+  bind.buffer_length= sizeof(buf);
+  bind.length= &len;
+  bind.is_null= &is_null;
+  bind.error= &err;
+  FAIL_IF(mysql_stmt_bind_result(stmt, &bind), mysql_stmt_error(stmt));
+
+  memset(buf, '#', sizeof(buf));
+  rc= mysql_stmt_fetch(stmt);
+  FAIL_IF(rc || len != 5 || memcmp(buf, "01.50", 5), "row 1 wrong");
+
+  memset(buf, '#', sizeof(buf));         /* a stale value can't hide behind row 1 */
+  len= 12345;
+  rc= mysql_stmt_fetch(stmt);
+  FAIL_IF(rc, "row 2: fetch failed");
+  FAIL_IF(len != 6 || memcmp(buf, "999.99", 6), "row 2 is not 999.99");
+
+  FAIL_IF(mysql_stmt_fetch(stmt) != MYSQL_NO_DATA, "expected end of data");
+  mysql_stmt_close(stmt);
+  mysql_query(mysql, "DROP TABLE IF EXISTS t_conc894");
+  return OK;
+}
+
+static int test_conc894_2(MYSQL *mysql)
+{
+  char buf[3];
+  unsigned long len= 12345;
+  my_bool is_null= 0, err= 0;
+  MYSQL_STMT *stmt;
+  MYSQL_BIND bind;
+  int rc;
+
+  SKIP_MYSQL(mysql);
+
+  FAIL_IF(mysql_query(mysql, "DROP TABLE IF EXISTS t_conc894"), mysql_error(mysql));
+  FAIL_IF(mysql_query(mysql, "CREATE TABLE t_conc894 (d DOUBLE(5,2) ZEROFILL)"),
+          mysql_error(mysql));
+  FAIL_IF(mysql_query(mysql, "INSERT INTO t_conc894 VALUES (999.99)"), mysql_error(mysql));
+
+  stmt= mysql_stmt_init(mysql);
+  FAIL_IF(!stmt, "mysql_stmt_init failed");
+  FAIL_IF(mysql_stmt_prepare(stmt, "SELECT d FROM t_conc894", -1) ||
+          mysql_stmt_execute(stmt), mysql_stmt_error(stmt));
+
+  memset(&bind, 0, sizeof(bind));
+  bind.buffer_type= MYSQL_TYPE_STRING;
+  bind.buffer= buf;
+  bind.buffer_length= sizeof(buf);
+  bind.length= &len;
+  bind.is_null= &is_null;
+  bind.error= &err;
+  FAIL_IF(mysql_stmt_bind_result(stmt, &bind), mysql_stmt_error(stmt));
+
+  rc= mysql_stmt_fetch(stmt);
+  diag("truncation case: rc=%d err=%d len=%lu", rc, (int)err, len);
+  FAIL_IF(!err, "truncation of a wide ZEROFILL value was not reported");
+  FAIL_IF(len != 6, "length must be the full untruncated length");
+  mysql_stmt_close(stmt);
+  mysql_query(mysql, "DROP TABLE IF EXISTS t_conc894");
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
+  {"test_conc894_0", test_conc894_0, TEST_CONNECTION_NEW, 0, NULL, NULL},
+  {"test_conc894_1", test_conc894_1, TEST_CONNECTION_NEW, 0, NULL, NULL},
+  {"test_conc894_2", test_conc894_2, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc821", test_conc821, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_overflow", test_overflow, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc702", test_conc702, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},

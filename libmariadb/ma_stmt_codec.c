@@ -906,11 +906,10 @@ static void convert_from_float(MYSQL_BIND *r_param, const MYSQL_FIELD *field, fl
       }
 
       /* check if ZEROFILL flag is active */
-      if (field->flags & ZEROFILL_FLAG)
+      if ((field->flags & ZEROFILL_FLAG) &&
+          (length < field->length) &&
+          (field->length <= MAX_DOUBLE_STRING_REP_LENGTH - 1))
       {
-        /* enough space available ? */
-        if (field->length < length || field->length > MAX_DOUBLE_STRING_REP_LENGTH - 1)
-          break;
         ma_bmove_upp(buff + field->length, buff + length, length);
         /* coverity[bad_memset] */
         memset((void*) buff, (int) '0', field->length - length);
@@ -1006,11 +1005,10 @@ static void convert_from_double(MYSQL_BIND *r_param, const MYSQL_FIELD *field, d
      }
 
      /* check if ZEROFILL flag is active */
-     if (field->flags & ZEROFILL_FLAG)
+     if ((field->flags & ZEROFILL_FLAG) &&
+         (length < field->length) &&
+         (field->length <= MAX_DOUBLE_STRING_REP_LENGTH - 1))
      {
-       /* enough space available ? */
-       if (field->length < length || field->length > MAX_DOUBLE_STRING_REP_LENGTH - 1)
-         break;
        ma_bmove_upp(buff + field->length, buff + length, length);
        /* coverity[bad_memset] */
        memset((void*) buff, (int) '0', field->length - length);
