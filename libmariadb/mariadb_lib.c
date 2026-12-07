@@ -2535,6 +2535,7 @@ static void mysql_close_options(MYSQL *mysql)
     free(mysql->options.extension->url);
     free(mysql->options.extension->connection_handler);
     free(mysql->options.extension->proxy_header);
+    free(mysql->options.extension->server_public_key);
     if(ma_hashtbl_inited(&mysql->options.extension->connect_attrs))
       ma_hashtbl_free(&mysql->options.extension->connect_attrs);
     if (ma_hashtbl_inited(&mysql->options.extension->userdata))
