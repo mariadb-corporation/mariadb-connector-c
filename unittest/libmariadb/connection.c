@@ -2741,6 +2741,150 @@ static int test_conc895(MYSQL *unused __attribute__((unused)))
   return OK;
 }
 
+/* CONC-XXX: compress=0, multi-statements=0, return-found-rows=0 in an option
+   file must not enable the option */
+
+#define CONF_FILE2 "./conc_flags_test.cnf"
+
+enum { OPT_COMPRESS, OPT_MULTI, OPT_FOUND_ROWS };
+
+struct flag_case {
+  int what;                    /* option under test */
+  const char *lines;           /* written after [client], verbatim */
+  int app_enables;             /* application enables the option before connecting */
+  int expected;                /* 1: option effective, 0: not */
+  const char *comment;
+};
+
+static const struct flag_case flag_cases[]= {
+  /* compress */
+  {OPT_COMPRESS, "compress=0\n",       0, 0, "compress=0 (initial bug)"},
+  {OPT_COMPRESS, "compress=OFF\n",     0, 0, "OFF"},
+  {OPT_COMPRESS, "compress=false\n",   0, 0, "false"},
+  {OPT_COMPRESS, "compress=0\r\n",     0, 0, "CRLF"},
+  {OPT_COMPRESS, "compress=foo\n",     0, 0, "unrecognized value: not enabled"},
+  {OPT_COMPRESS, "compress=1\n",       0, 1, "=1"},
+  {OPT_COMPRESS, "compress=ON\n",      0, 1, "ON"},
+  {OPT_COMPRESS, "compress=TRUE\n",    0, 1, "TRUE"},
+  {OPT_COMPRESS, "compress\n",         0, 1, "bare option"},
+  {OPT_COMPRESS, "compress",           0, 1, "bare option, last line, no newline"},
+  /* documented limitation: the file doesn't switch off what the application enabled */
+  {OPT_COMPRESS, "compress=0\n",       1, 1, "app enabled, file says 0: stays on"},
+
+  /* multi-statements and its alias */
+  {OPT_MULTI, "multi-statements=0\n",  0, 0, "multi-statements=0 (the bug)"},
+  {OPT_MULTI, "multi_statements=0\n",  0, 0, "underscore spelling"},
+  {OPT_MULTI, "multi-queries=0\n",     0, 0, "multi-queries=0"},
+  {OPT_MULTI, "multi-statements=OFF\n",0, 0, "OFF"},
+  {OPT_MULTI, "multi-statements=foo\n",0, 0, "unrecognized value: not enabled"},
+  {OPT_MULTI, "multi-statements=1\n",  0, 1, "=1"},
+  {OPT_MULTI, "multi-queries=ON\n",    0, 1, "multi-queries=ON"},
+  {OPT_MULTI, "multi-statements\n",    0, 1, "bare option"},
+
+  /* return-found-rows was already registered as MARIADB_OPTION_NONE */
+  {OPT_FOUND_ROWS, "return-found-rows=0\n",   0, 0, "return-found-rows=0"},
+  {OPT_FOUND_ROWS, "return-found-rows=OFF\n", 0, 0, "OFF"},
+  {OPT_FOUND_ROWS, "return-found-rows=1\n",   0, 1, "=1"},
+  {OPT_FOUND_ROWS, "return-found-rows\n",     0, 1, "bare option"},
+  {0, NULL, 0, 0, NULL}
+};
+
+static int is_compressed(MYSQL *m)
+{
+  MYSQL_RES *res;
+  MYSQL_ROW row;
+  int on= 0;
+
+  if (mysql_query(m, "SHOW SESSION STATUS LIKE 'Compression'") ||
+      !(res= mysql_store_result(m)))
+    return -1;
+  if ((row= mysql_fetch_row(res)) && row[1])
+    on= !strcmp(row[1], "ON");
+  mysql_free_result(res);
+  return on;
+}
+
+static int multi_runs(MYSQL *m)
+{
+  if (mysql_query(m, "SELECT 1; SELECT 2"))
+    return 0;                                /* fails with a syntax error */
+  do {
+    MYSQL_RES *res= mysql_store_result(m);
+    if (res)
+      mysql_free_result(res);
+  } while (mysql_next_result(m) == 0);
+  return 1;
+}
+
+/* UPDATE of a row that matches but doesn't change: 1 affected row only if
+   CLIENT_FOUND_ROWS is set */
+static int found_rows_on(MYSQL *m)
+{
+  if (mysql_query(m, "UPDATE t_conc_flags SET a= 1 WHERE a= 1"))
+    return -1;
+  return mysql_affected_rows(m) == 1;
+}
+
+static int test_conc893(MYSQL *setup)
+{
+  int i, failed= 0;
+
+  SKIP_MYSQL(setup);
+
+  FAIL_IF(mysql_query(setup, "DROP TABLE IF EXISTS t_conc_flags") ||
+          mysql_query(setup, "CREATE TABLE t_conc_flags (a INT)") ||
+          mysql_query(setup, "INSERT INTO t_conc_flags VALUES (1)"),
+          mysql_error(setup));
+
+  for (i= 0; flag_cases[i].lines; i++)
+  {
+    const struct flag_case *c= &flag_cases[i];
+    MYSQL *m= mysql_init(NULL);
+    FILE *f;
+    int actual= -1;
+
+    FAIL_IF(!m, "mysql_init failed");
+    FAIL_IF(!(f= fopen(CONF_FILE2, "wb")), "cannot write option file");
+    fputs("[client]\n", f);
+    fputs(c->lines, f);
+    fclose(f);
+
+    if (c->app_enables && c->what == OPT_COMPRESS)
+      mysql_options(m, MYSQL_OPT_COMPRESS, 0);
+
+    mysql_options(m, MYSQL_READ_DEFAULT_FILE, CONF_FILE2);
+    mysql_options(m, MYSQL_READ_DEFAULT_GROUP, "client");
+
+    if (!my_test_connect(m, hostname, username, password, schema,
+                         port, socketname, 0))
+    {
+      diag("case %d (%s): connect failed: %s", i, c->comment, mysql_error(m));
+      mysql_close(m);
+      failed++;
+      continue;
+    }
+
+    switch (c->what) {
+    case OPT_COMPRESS:    actual= is_compressed(m); break;
+    case OPT_MULTI:       actual= multi_runs(m);    break;
+    case OPT_FOUND_ROWS:  actual= found_rows_on(m); break;
+    }
+
+    if (actual != c->expected)
+    {
+      diag("case %d (%s): [%s] expected %d, got %d",
+           i, c->comment, c->lines, c->expected, actual);
+      failed++;
+    }
+    mysql_close(m);
+  }
+
+  remove(CONF_FILE2);
+  mysql_query(setup, "DROP TABLE IF EXISTS t_conc_flags");
+  FAIL_IF(failed, "flag options in option file are wrong");
+  return OK;
+}
+
 
 struct my_tests_st my_tests[] = {
 #ifdef WIN32
@@ -2750,6 +2894,7 @@ struct my_tests_st my_tests[] = {
 #ifdef HAVE_test_conc748
   {"test_conc748", test_conc748, TEST_CONNECTION_NONE, 0, NULL, NULL},
 #endif
+  {"test_conc893", test_conc893, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
   {"test_conc895", test_conc895, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_conc897", test_conc897, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_conc505", test_conc505, TEST_CONNECTION_NONE, 0, NULL, NULL},

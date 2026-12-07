@@ -716,9 +716,9 @@ struct st_default_options mariadb_defaults[] =
 {
   {{MARIADB_OPT_PORT}, MARIADB_OPTION_INT,"port"},
   {{MARIADB_OPT_UNIXSOCKET}, MARIADB_OPTION_STR, "socket"},
-  {{MYSQL_OPT_COMPRESS}, MARIADB_OPTION_BOOL, "compress"},
+  {{MYSQL_OPT_COMPRESS}, MARIADB_OPTION_NONE, "compress"},
   {{MARIADB_OPT_PASSWORD}, MARIADB_OPTION_STR, "password"},
-  {{MYSQL_OPT_NAMED_PIPE}, MARIADB_OPTION_BOOL, "pipe"},
+  {{MYSQL_OPT_NAMED_PIPE}, MARIADB_OPTION_NONE, "pipe"},
   {{MYSQL_OPT_CONNECT_TIMEOUT}, MARIADB_OPTION_INT, "timeout"},
   {{MARIADB_OPT_USER}, MARIADB_OPTION_STR, "user"},
   {{MYSQL_INIT_COMMAND}, MARIADB_OPTION_STR, "init-command"},
@@ -744,9 +744,9 @@ struct st_default_options mariadb_defaults[] =
   {{MYSQL_OPT_NET_BUFFER_LENGTH}, MARIADB_OPTION_SIZET, "net-buffer-length"},
   {{MYSQL_OPT_PROTOCOL}, MARIADB_OPTION_INT, "protocol"},
   {{MYSQL_SHARED_MEMORY_BASE_NAME}, MARIADB_OPTION_STR,"shared-memory-base-name"},
-  {{MARIADB_OPT_MULTI_RESULTS}, MARIADB_OPTION_BOOL, "multi-results"},
-  {{MARIADB_OPT_MULTI_STATEMENTS}, MARIADB_OPTION_BOOL, "multi-statements"},
-  {{MARIADB_OPT_MULTI_STATEMENTS}, MARIADB_OPTION_BOOL, "multi-queries"},
+  {{MARIADB_OPT_MULTI_RESULTS}, MARIADB_OPTION_NONE, "multi-results"},
+  {{MARIADB_OPT_MULTI_STATEMENTS}, MARIADB_OPTION_NONE, "multi-statements"},
+  {{MARIADB_OPT_MULTI_STATEMENTS}, MARIADB_OPTION_NONE, "multi-queries"},
   {{MYSQL_SECURE_AUTH}, MARIADB_OPTION_BOOL, "secure-auth"},
   {{MYSQL_REPORT_DATA_TRUNCATION}, MARIADB_OPTION_BOOL, "report-data-truncation"},
   {{MYSQL_OPT_RECONNECT}, MARIADB_OPTION_BOOL, "reconnect"},
@@ -967,6 +967,20 @@ my_bool _mariadb_set_conf_option(MYSQL *mysql, const char *config_option, const 
                         option_val = (void*)config_value;
                     break;
                 case MARIADB_OPTION_NONE:
+                    val_bool= 0;
+                    /* mysql_optionsv() ignores the argument for these options and
+                       always enables them, so only call it for a true value:
+                       "opt", "opt=1", "opt=ON" ... enable, "opt=0", "opt=OFF" ... don't */
+                    if (ma_parse_bool(config_value, &val_bool))
+                    {
+                        free(mutable_option);
+                        return 1;               /* unrecognized value */
+                    }
+                    if (!val_bool)
+                    {
+                        free(mutable_option);
+                        return 0;               /* false: nothing to enable */
+                    }
                     break;
                 }
 
