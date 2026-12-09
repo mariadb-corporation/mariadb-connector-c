@@ -2829,6 +2829,7 @@ static int test_conc893(MYSQL *setup)
 {
   int i, failed= 0;
 
+  SKIP_MAXSCALE;
   SKIP_MYSQL(setup);
 
   FAIL_IF(mysql_query(setup, "DROP TABLE IF EXISTS t_conc_flags") ||
