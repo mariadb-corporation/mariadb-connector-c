@@ -29,6 +29,11 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 #include "my_test.h"
 #include "ma_common.h"
+#ifndef _WIN32
+#include <sys/socket.h>
+#else
+#include <winsock2.h>
+#endif
 
 static int test_conc75(MYSQL *my)
 {
@@ -926,7 +931,52 @@ static int test_maxcolumns(MYSQL *mysql)
   return OK;
 }
 
+static int test_address_family(MYSQL *unused __attribute__((unused)))
+{
+  MYSQL *mysql;
+  int family, got, bad= 9999;
+  int rc;
+
+  mysql= mysql_init(NULL);
+  FAIL_IF(!mysql, "mysql_init failed");
+
+  family= AF_INET;
+  rc= mysql_optionsv(mysql, MARIADB_OPT_NET_ADDRESS_FAMILY, &family);
+  check_mysql_rc(rc, mysql);
+  rc= mysql_get_optionv(mysql, MARIADB_OPT_NET_ADDRESS_FAMILY, &got);
+  check_mysql_rc(rc, mysql);
+  FAIL_IF(got != AF_INET, "expected AF_INET");
+
+  family= AF_INET6;
+  rc= mysql_optionsv(mysql, MARIADB_OPT_NET_ADDRESS_FAMILY, &family);
+  check_mysql_rc(rc, mysql);
+  rc= mysql_get_optionv(mysql, MARIADB_OPT_NET_ADDRESS_FAMILY, &got);
+  check_mysql_rc(rc, mysql);
+  FAIL_IF(got != AF_INET6, "expected AF_INET6");
+
+  family= AF_UNSPEC;
+  rc= mysql_optionsv(mysql, MARIADB_OPT_NET_ADDRESS_FAMILY, &family);
+  check_mysql_rc(rc, mysql);
+  rc= mysql_get_optionv(mysql, MARIADB_OPT_NET_ADDRESS_FAMILY, &got);
+  check_mysql_rc(rc, mysql);
+  FAIL_IF(got != AF_UNSPEC, "expected AF_UNSPEC");
+
+  rc= mysql_optionsv(mysql, MARIADB_OPT_NET_ADDRESS_FAMILY, &bad);
+  FAIL_IF(!rc, "invalid family should fail");
+  FAIL_UNLESS(mysql_errno(mysql) == CR_INVALID_PARAMETER_NO,
+              "expected CR_INVALID_PARAMETER_NO");
+
+  rc= mysql_optionsv(mysql, MARIADB_OPT_NET_ADDRESS_FAMILY, NULL);
+  FAIL_IF(!rc, "NULL family should fail");
+  FAIL_UNLESS(mysql_errno(mysql) == CR_INVALID_PARAMETER_NO,
+              "expected CR_INVALID_PARAMETER_NO");
+
+  mysql_close(mysql);
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
+  {"test_address_family", test_address_family, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_maxcolumns", test_maxcolumns, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc624", test_conc624, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
   {"test_conc75", test_conc75, TEST_CONNECTION_DEFAULT, 0,  NULL,  NULL},

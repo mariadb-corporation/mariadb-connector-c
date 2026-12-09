@@ -91,6 +91,8 @@ struct st_mysql_options_extension {
   int (*tls_verification_callback)(MARIADB_TLS *ctls, unsigned int flags);
   unsigned char zstd_compression_level;
   unsigned int max_columns;
+  /* AF_UNSPEC (0), AF_INET, or AF_INET6. Used by pvio_socket getaddrinfo(). */
+  int address_family;
 };
 
 typedef struct st_connection_handler
