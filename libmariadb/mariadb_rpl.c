@@ -39,7 +39,7 @@
 #endif
 
 #define RPL_EVENT_HEADER_SIZE 19
-#define RPL_ERR_POS(r) (r)->filename ? (size_t)(r)->filename_length : (size_t)0, \
+#define RPL_ERR_POS(r) (r)->filename ? (int)(r)->filename_length : 0, \
                        (r)->filename ? (r)->filename : (const char *)"", \
                        (long)(r)->start_position
 #define RPL_CHECK_NULL_POS(position, end)\
@@ -234,11 +234,13 @@ static inline int rpl_byte_size(uint32_t x)
 void rpl_set_error(MARIADB_RPL *rpl,
                    unsigned int error_nr,
                    const char *format,
-                    ...)
+                   ...)
 {
   va_list ap;
-
   const char *errmsg= NULL;
+
+  if (!rpl)
+    return;
 
   if (!format)
   {
@@ -252,7 +254,7 @@ void rpl_set_error(MARIADB_RPL *rpl,
 
   if (error_nr == CR_BINLOG_ERROR && (!rpl || !rpl->filename))
   {
-    errmsg = "Binary log error: (No file context available). Details: %s";
+    errmsg= "Binary log error: (No file context available). Details: %s";
   }
 
   rpl->error_no= error_nr;
@@ -260,13 +262,12 @@ void rpl_set_error(MARIADB_RPL *rpl,
   vsnprintf(rpl->error_msg, MYSQL_ERRMSG_SIZE - 1,
             format ? format : errmsg, ap);
   va_end(ap);
+  rpl->error_msg[MYSQL_ERRMSG_SIZE - 1]= 0;
 
   /* For backward compatibility we also need to set a connection
      error, if we read from primary instead of file */
   if (rpl->mysql)
-  {
-    my_set_error(rpl->mysql, error_nr, SQLSTATE_UNKNOWN, rpl->error_msg);
-  }
+    my_set_error(rpl->mysql, error_nr, SQLSTATE_UNKNOWN, "%s", rpl->error_msg);
 }
 
 const char * STDCALL mariadb_rpl_error(MARIADB_RPL *rpl)
@@ -1221,12 +1222,16 @@ int STDCALL mariadb_rpl_open(MARIADB_RPL *rpl)
 
 static int ma_set_rpl_filename(MARIADB_RPL *rpl, const unsigned char *filename, size_t len)
 {
+  char *new_name;
+
   if (!rpl)
     return 1;
-  free(rpl->filename);
-  if (!(rpl->filename= (char *)malloc(len)))
+  if (!(new_name= (char *)malloc(len + 1)))
     return 1;
-  memcpy(rpl->filename, filename, len);
+  memcpy(new_name, filename, len);
+  new_name[len]= 0;
+  free(rpl->filename);
+  rpl->filename= new_name;
   rpl->filename_length= (uint32_t)len;
   return 0;
 }
@@ -1761,7 +1766,7 @@ MARIADB_RPL_EVENT * STDCALL mariadb_rpl_fetch(MARIADB_RPL *rpl, MARIADB_RPL_EVEN
       if ((rpl_event->event.format_description.format = binlog_format) < 4)
       {
         mariadb_free_rpl_event(rpl_event);
-        rpl_set_error(rpl, CR_ERR_UNSUPPORTED_BINLOG_FORMAT, SQLSTATE_UNKNOWN, 0,
+        rpl_set_error(rpl, CR_ERR_UNSUPPORTED_BINLOG_FORMAT, 0,
                      RPL_ERR_POS(rpl), binlog_format);
         return 0;
       }
@@ -1883,7 +1888,7 @@ MARIADB_RPL_EVENT * STDCALL mariadb_rpl_fetch(MARIADB_RPL *rpl, MARIADB_RPL_EVEN
             uncompressed_len > MAX_PACKET_LENGTH)
         {
           mariadb_free_rpl_event(rpl_event);
-          rpl_set_error(rpl, CR_ERR_BINLOG_UNCOMPRESS, SQLSTATE_UNKNOWN, RPL_ERR_POS(rpl));
+          rpl_set_error(rpl, CR_ERR_BINLOG_UNCOMPRESS, 0, RPL_ERR_POS(rpl));
           return 0;
         }
         source_len= (uLongf)(len - header_size);
@@ -1896,7 +1901,7 @@ MARIADB_RPL_EVENT * STDCALL mariadb_rpl_fetch(MARIADB_RPL *rpl, MARIADB_RPL_EVEN
            (Bytef*)ev + header_size, source_len) != Z_OK))
         {
           mariadb_free_rpl_event(rpl_event);
-          rpl_set_error(rpl, CR_ERR_BINLOG_UNCOMPRESS, SQLSTATE_UNKNOWN, RPL_ERR_POS(rpl));
+          rpl_set_error(rpl, CR_ERR_BINLOG_UNCOMPRESS, 0, RPL_ERR_POS(rpl));
           return 0;
         }
         rpl_event->event.query.statement.length= uncompressed_len;
@@ -2577,7 +2582,7 @@ MARIADB_RPL_EVENT * STDCALL mariadb_rpl_fetch(MARIADB_RPL *rpl, MARIADB_RPL_EVEN
             uncompressed_len == 0 ||
             uncompressed_len > MAX_PACKET_LENGTH)
         {
-          rpl_set_error(rpl, CR_ERR_BINLOG_UNCOMPRESS, SQLSTATE_UNKNOWN, RPL_ERR_POS(rpl));
+          rpl_set_error(rpl, CR_ERR_BINLOG_UNCOMPRESS, 0, RPL_ERR_POS(rpl));
           mariadb_free_rpl_event(rpl_event);
           return NULL;
         }
@@ -2595,7 +2600,7 @@ MARIADB_RPL_EVENT * STDCALL mariadb_rpl_fetch(MARIADB_RPL *rpl, MARIADB_RPL_EVEN
         if ((uncompress((Bytef*)rpl_event->event.rows.row_data, (uLong *)&dest_len,
            (Bytef*)ev + header_size, source_len) != Z_OK))
         {
-          rpl_set_error(rpl, CR_ERR_BINLOG_UNCOMPRESS, SQLSTATE_UNKNOWN, 0, RPL_ERR_POS(rpl));
+          rpl_set_error(rpl, CR_ERR_BINLOG_UNCOMPRESS, 0, RPL_ERR_POS(rpl));
           mariadb_free_rpl_event(rpl_event);
           return NULL;
         }
@@ -2649,7 +2654,7 @@ MARIADB_RPL_EVENT * STDCALL mariadb_rpl_fetch(MARIADB_RPL *rpl, MARIADB_RPL_EVEN
         crc= crc32(crc, checksum_start, (uint32_t)(ev_end - checksum_start - 4));
         if (rpl_event->checksum != (uint32_t)crc)
         {
-          rpl_set_error(rpl, CR_ERR_CHECKSUM_VERIFICATION_ERROR, SQLSTATE_UNKNOWN, 0,
+          rpl_set_error(rpl, CR_ERR_CHECKSUM_VERIFICATION_ERROR, 0,
                        RPL_ERR_POS(rpl),
                        rpl_event->checksum, (uint32_t)crc);
           mariadb_free_rpl_event(rpl_event);
@@ -2699,31 +2704,30 @@ int STDCALL mariadb_rpl_optionsv(MARIADB_RPL *rpl,
   switch (option) {
   case MARIADB_RPL_FILENAME:
   {
-    char *arg1= va_arg(ap, char *);
-    rpl->filename_length= (uint32_t)va_arg(ap, size_t);
-    free((void *)rpl->filename);
-    rpl->filename= NULL;
-    if (rpl->filename_length)
+    const char *arg1= va_arg(ap, const char *);
+    size_t len= va_arg(ap, size_t);
+    char *new_name= NULL;
+
+    if (arg1)
     {
-      if ((rpl->filename= (char *)malloc(rpl->filename_length)))
-        memcpy((void *)rpl->filename, arg1, rpl->filename_length);
-      else {
-        va_end(ap);
-        rpl_set_error(rpl, CR_OUT_OF_MEMORY, 0);
-        return 1;
-      }
-    }
-    else if (arg1)
-    {
-      rpl->filename= strdup((const char *)arg1);
-      if (!rpl->filename)
+      if (!len)
+        len= strlen(arg1);
+      if (len >= UINT32_MAX ||
+          !(new_name= (char *)malloc(len + 1)))
       {
         va_end(ap);
         rpl_set_error(rpl, CR_OUT_OF_MEMORY, 0);
         return 1;
       }
-      rpl->filename_length= (uint32_t)strlen(rpl->filename);
+      memcpy(new_name, arg1, len);
+      new_name[len]= 0;
     }
+    else
+      len= 0;
+
+    free((void *)rpl->filename);
+    rpl->filename= new_name;
+    rpl->filename_length= (uint32_t)len;
     break;
   }
   case MARIADB_RPL_SERVER_ID:

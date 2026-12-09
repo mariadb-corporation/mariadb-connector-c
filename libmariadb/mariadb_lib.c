@@ -2386,7 +2386,7 @@ my_bool STDCALL mariadb_reconnect(MYSQL *mysql)
     /* don't free options (CONC-118) */
     memset(&tmp_mysql.options, 0, sizeof(struct st_mysql_options));
     my_set_error(mysql, tmp_mysql.net.last_errno,
-                        tmp_mysql.net.sqlstate,
+                        tmp_mysql.net.sqlstate, "%s", 
                         tmp_mysql.net.last_error);
     mysql_close(&tmp_mysql);
     return(1);

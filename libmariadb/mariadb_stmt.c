@@ -65,7 +65,7 @@
 
 
 #define UPDATE_STMT_ERROR(stmt)\
-stmt_set_error((stmt), (stmt)->mysql->net.last_errno, (stmt)->mysql->net.sqlstate, (stmt)->mysql->net.last_error)
+stmt_set_error((stmt), (stmt)->mysql->net.last_errno, (stmt)->mysql->net.sqlstate, "%s", (stmt)->mysql->net.last_error)
 
 #define STMT_NUM_OFS(type, a, r) (((type *)(a))[r])
 #define MADB_RESET_ERROR     1
@@ -89,10 +89,10 @@ static my_bool is_not_null= 0;
 static my_bool is_null= 1;
 
 void stmt_set_error(MYSQL_STMT *stmt,
-                  unsigned int error_nr,
-                  const char *sqlstate,
-                  const char *format,
-                  ...)
+                    unsigned int error_nr,
+                    const char *sqlstate,
+                    const char *format,
+                    ...)
 {
   va_list ap;
 
@@ -108,23 +108,15 @@ void stmt_set_error(MYSQL_STMT *stmt,
     else {
       snprintf(stmt->last_error, MYSQL_ERRMSG_SIZE - 1,
                ER_UNKNOWN_ERROR_CODE, error_nr);
+      stmt->last_error[MYSQL_ERRMSG_SIZE - 1]= 0;
       return;
     }
-  }
-
-  /* Fix for CONC-627: If this is a server error message, we don't
-     need to substitute and possible variadic arguments will be
-     ignored */
-  if (!IS_MYSQL_ERROR(error_nr) && !IS_MARIADB_ERROR(error_nr))
-  {
-    strncpy(stmt->last_error, format, MYSQL_ERRMSG_SIZE - 1);
-    return;
   }
 
   va_start(ap, format);
   vsnprintf(stmt->last_error, MYSQL_ERRMSG_SIZE - 1, errmsg, ap);
   va_end(ap);
-  return;
+  stmt->last_error[MYSQL_ERRMSG_SIZE - 1]= 0;
 }
 
 my_bool mthd_supported_buffer_type(enum enum_field_types type)
@@ -351,7 +343,7 @@ int mthd_stmt_read_all_rows(MYSQL_STMT *stmt)
     }
   }
   stmt->result_cursor= 0;
-  stmt_set_error(stmt, stmt->mysql->net.last_errno, stmt->mysql->net.sqlstate,
+  stmt_set_error(stmt, stmt->mysql->net.last_errno, stmt->mysql->net.sqlstate, "%s",
       stmt->mysql->net.last_error);
   return(1);
 
@@ -510,7 +502,7 @@ int mthd_stmt_fetch_to_bind(MYSQL_STMT *stmt, unsigned char *row, ulong length)
 
     if (!ps_fetch_func->func) {
       snprintf(errmsg, sizeof(errmsg)-1, "Unknow/unsupported field type: %d", field->type);
-      stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, errmsg);
+      stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, "%s", errmsg);
       return MYSQL_DATA_MALFORMED;
     }
 
@@ -526,7 +518,7 @@ int mthd_stmt_fetch_to_bind(MYSQL_STMT *stmt, unsigned char *row, ulong length)
           int rc= stmt->u.result_callback_ex(stmt->user_data, i, NULL, end);
 
           if (rc) {
-            stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN,
+            stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, "%s",
                            "Result callback reported an error");
             return MYSQL_DATA_MALFORMED;
           }
@@ -556,7 +548,7 @@ int mthd_stmt_fetch_to_bind(MYSQL_STMT *stmt, unsigned char *row, ulong length)
                                      &data_len) != MARIADB_LENENC_OK)
       {
         snprintf(errmsg, sizeof(errmsg)-1, "Malformed packet: Column %d has an invalid length prefix", i);
-        stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, errmsg);
+        stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, "%s", errmsg);
         return MYSQL_DATA_MALFORMED;
       }
 
@@ -565,7 +557,7 @@ int mthd_stmt_fetch_to_bind(MYSQL_STMT *stmt, unsigned char *row, ulong length)
       /* CONC-820: 1. Check sentinel */
       if (data_len > packet_left) {
         snprintf(errmsg, sizeof(errmsg)-1, "Malformed packet: Column %d has length %lu, while remaining space is %zu bytes", i, data_len, packet_left);
-        stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, errmsg);
+        stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, "%s", errmsg);
         return MYSQL_DATA_MALFORMED;
       }
       col_end= tmp_row + data_len;      /* the column boundary is owned by C/C */
@@ -573,7 +565,7 @@ int mthd_stmt_fetch_to_bind(MYSQL_STMT *stmt, unsigned char *row, ulong length)
       /* temporal types only allow a few lengths */
       if (!ma_column_len_valid(field->type, data_len)) {
         snprintf(errmsg, sizeof(errmsg) - 1, "Malformed packet: invalid length %lu for column %d", data_len, i);
-        stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, errmsg);
+        stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, "%s", errmsg);
         return MYSQL_DATA_MALFORMED;
       }
 
@@ -587,7 +579,7 @@ int mthd_stmt_fetch_to_bind(MYSQL_STMT *stmt, unsigned char *row, ulong length)
           if (field->length > MAX_ZEROFILL_LEN) {
             snprintf(errmsg, sizeof(errmsg) - 1, "Malformed packet: length is %lu, while maximum display length for column %d is %u bytes",
                    field->length, i, MAX_ZEROFILL_LEN);
-            stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, errmsg);
+            stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, "%s", errmsg);
             return MYSQL_DATA_MALFORMED;
           }
           break;
@@ -595,7 +587,7 @@ int mthd_stmt_fetch_to_bind(MYSQL_STMT *stmt, unsigned char *row, ulong length)
           if (data_len > MAX_DECIMAL_LEN || field->length > MAX_DECIMAL_LEN) {
             snprintf(errmsg, sizeof(errmsg) - 1, "Malformed packet: length is %lu, while maximum length for decimal in column %d is %u bytes",
                    field->length, i, MAX_DECIMAL_LEN);
-            stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, errmsg);
+            stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, "%s", errmsg);
             return MYSQL_DATA_MALFORMED;
           }
           break;
@@ -2190,7 +2182,7 @@ int mthd_stmt_read_execute_response(MYSQL_STMT *stmt)
 
   if (ret)
   {
-    stmt_set_error(stmt, mysql->net.last_errno, mysql->net.sqlstate,
+    stmt_set_error(stmt, mysql->net.last_errno, mysql->net.sqlstate, "%s",
        mysql->net.last_error);
     /* if mariadb_stmt_execute_direct was used, we need to send the number
        of parameters to the specified prebinded value to prevent possible
@@ -2691,7 +2683,7 @@ int STDCALL mysql_stmt_next_result(MYSQL_STMT *stmt)
   if (mysql_next_result(stmt->mysql))
   {
     stmt->state= MYSQL_STMT_FETCH_DONE;
-    stmt_set_error(stmt, stmt->mysql->net.last_errno, stmt->mysql->net.sqlstate,
+    stmt_set_error(stmt, stmt->mysql->net.last_errno, stmt->mysql->net.sqlstate, "%s",
         stmt->mysql->net.last_error);
     return(1);
   }
@@ -2833,7 +2825,7 @@ fail:
   /* CONC-633: If prepare returned an error, we ignore error from execute */
   if (mysql_stmt_errno(stmt))
   {
-    my_set_error(mysql, mysql_stmt_errno(stmt), mysql_stmt_sqlstate(stmt),
+    my_set_error(mysql, mysql_stmt_errno(stmt), mysql_stmt_sqlstate(stmt), "%s",
                  mysql_stmt_error(stmt));
     stmt->state= MYSQL_STMT_INITTED;
   }

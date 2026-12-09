@@ -221,7 +221,7 @@ my_bool mysql_handle_local_infile(MYSQL *conn, const char *filename, my_bool can
     int tmp_errno;
 
     tmp_errno= conn->options.local_infile_error(info, tmp_buf, sizeof(tmp_buf));
-    my_set_error(conn, tmp_errno, SQLSTATE_UNKNOWN, tmp_buf);
+    my_set_error(conn, tmp_errno, SQLSTATE_UNKNOWN, "%s", tmp_buf);
     ma_net_write(&conn->net, (unsigned char *)"", 0);
     ma_net_flush(&conn->net);
     goto infile_error;
@@ -250,7 +250,7 @@ my_bool mysql_handle_local_infile(MYSQL *conn, const char *filename, my_bool can
   {
     char tmp_buf[MYSQL_ERRMSG_SIZE];
     int tmp_errno= conn->options.local_infile_error(info, tmp_buf, sizeof(tmp_buf));
-    my_set_error(conn, tmp_errno, SQLSTATE_UNKNOWN, tmp_buf);
+    my_set_error(conn, tmp_errno, SQLSTATE_UNKNOWN, "%s", tmp_buf);
     goto infile_error;
   }
 
