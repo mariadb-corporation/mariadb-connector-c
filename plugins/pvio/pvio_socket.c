@@ -645,6 +645,26 @@ pvio_socket_connect_sync_or_async(MARIADB_PVIO *pvio,
   return pvio_socket_internal_connect(pvio, name, namelen);
 }
 
+/* ::ffff:a.b.c.d is an IPv4 connection. macOS getaddrinfo() returns one for
+   an IPv4 literal when ai_family is AF_INET6, even with AI_V4MAPPED unset. */
+static my_bool
+pvio_addrinfo_is_v4mapped(const struct addrinfo *ai)
+{
+#if defined(AF_INET6)
+  const struct sockaddr_in6 *sin6;
+  static const unsigned char v4_prefix[12]=
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+  if (!ai || ai->ai_family != AF_INET6 || !ai->ai_addr ||
+      (size_t)ai->ai_addrlen < sizeof(struct sockaddr_in6))
+    return 0;
+  sin6= (const struct sockaddr_in6 *)ai->ai_addr;
+  return memcmp(sin6->sin6_addr.s6_addr, v4_prefix, sizeof(v4_prefix)) == 0;
+#else
+  (void)ai;
+  return 0;
+#endif
+}
+
 my_bool pvio_socket_connect(MARIADB_PVIO *pvio, MA_PVIO_CINFO *cinfo)
 {
   struct st_pvio_socket *csock= NULL;
@@ -712,6 +732,7 @@ my_bool pvio_socket_connect(MARIADB_PVIO *pvio, MA_PVIO_CINFO *cinfo)
     char server_port[NI_MAXSERV];
     int gai_rc;
     int rc= 0;
+    int skipped_v4mapped= 0;
     time_t start_t= time(NULL);
 #ifdef _WIN32
     DWORD wait_gai;
@@ -786,6 +807,14 @@ my_bool pvio_socket_connect(MARIADB_PVIO *pvio, MA_PVIO_CINFO *cinfo)
        we are able to connect to one address or all connect attempts failed */
     for (save_res= res; save_res; save_res= save_res->ai_next)
     {
+      /* --ipv6 must not connect through an IPv4-mapped address. */
+#ifdef AF_INET6
+      if (hints.ai_family == AF_INET6 && pvio_addrinfo_is_v4mapped(save_res))
+      {
+        skipped_v4mapped++;
+        continue;
+      }
+#endif
       /* CONC-364: Avoid leak of open sockets */
       if (csock->socket != INVALID_SOCKET)
         closesocket(csock->socket);
@@ -829,6 +858,13 @@ my_bool pvio_socket_connect(MARIADB_PVIO *pvio, MA_PVIO_CINFO *cinfo)
     freeaddrinfo(res);
     if (bind_res)
       freeaddrinfo(bind_res);
+
+    if (skipped_v4mapped && csock->socket == INVALID_SOCKET)
+    {
+      PVIO_SET_ERROR(cinfo->mysql, CR_UNKNOWN_HOST, SQLSTATE_UNKNOWN,
+                     ER(CR_UNKNOWN_HOST), cinfo->host, EAI_NONAME);
+      goto error;
+    }
 
     if (csock->socket == INVALID_SOCKET)
     {
