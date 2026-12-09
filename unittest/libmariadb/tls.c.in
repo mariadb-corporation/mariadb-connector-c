@@ -35,6 +35,25 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include <openssl/ssl.h>
 #endif
 
+#ifdef WIN32
+  #ifndef _WINSOCK_DEPRECATED_NO_WARNINGS
+    #define _WINSOCK_DEPRECATED_NO_WARNINGS
+  #endif
+  #include <winsock2.h>
+  #include <ws2tcpip.h>
+  #define CLOSE_SOCKET(s) closesocket(s)
+  #define IS_VALID_SOCKET(s) ((s) != INVALID_SOCKET)
+#else
+  #include <sys/socket.h>
+  #include <netinet/in.h>
+  #include <arpa/inet.h>
+  #include <unistd.h>
+  #define SOCKET int
+  #define CLOSE_SOCKET(s) close(s)
+  #define IS_VALID_SOCKET(s) ((s) >= 0)
+  #define Sleep(ms) usleep((ms) * 1000)
+#endif
+
 my_bool have_dummy_server= 0;
 
 #define CHECK_DUMMY_SERVER()\
@@ -45,6 +64,47 @@ if (!have_dummy_server) {\
 
 #define CHECK_TLS_VALIDATION(m, flag, text) \
   FAIL_IF(!((m)->extension->tls_validation & (flag)), (text))
+
+static char tls_hostname_buf[256];
+
+static my_bool resolves_to_loopback_v4(const char *name)
+{
+  struct addrinfo hints, *res= NULL, *p;
+  my_bool ok= 0;
+
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family= AF_INET;
+  hints.ai_socktype= SOCK_STREAM;
+  if (getaddrinfo(name, NULL, &hints, &res))
+    return 0;
+  for (p= res; p; p= p->ai_next)
+    if ((ntohl(((struct sockaddr_in *)p->ai_addr)->sin_addr.s_addr) >> 24) == 127)
+      ok= 1;
+  freeaddrinfo(res);
+  return ok;
+}
+
+static char *detect_dummy_host(void)
+{
+  char dotted[sizeof(tls_hostname_buf) + 2];
+#ifdef _WIN32
+  WSADATA wsa;
+
+  if (WSAStartup(MAKEWORD(2, 2), &wsa))
+    return (char *)"127.0.0.1";
+#endif
+
+  if (!gethostname(tls_hostname_buf, sizeof(tls_hostname_buf) - 1) &&
+      tls_hostname_buf[0])
+  {
+    tls_hostname_buf[sizeof(tls_hostname_buf) - 1]= 0;
+    snprintf(dotted, sizeof(dotted), "%s.", tls_hostname_buf);
+    if (resolves_to_loopback_v4(tls_hostname_buf) &&
+        resolves_to_loopback_v4(dotted))
+      return tls_hostname_buf;
+  }
+  return (char *)"127.0.0.1";
+}
 
 static my_bool is_local_connection(const char *hostname)
 {
@@ -156,50 +216,33 @@ static int tls_abort_after_handshake(MARIADB_TLS *ctls, unsigned int flags)
   return 1;
 }
 
-#ifdef WIN32
-  #ifndef _WINSOCK_DEPRECATED_NO_WARNINGS
-    #define _WINSOCK_DEPRECATED_NO_WARNINGS
-  #endif
-  #include <winsock2.h>
-  #include <ws2tcpip.h>
-  #define CLOSE_SOCKET(s) closesocket(s)
-  #define IS_VALID_SOCKET(s) ((s) != INVALID_SOCKET)
-#else
-  #include <sys/socket.h>
-  #include <netinet/in.h>
-  #include <arpa/inet.h>
-  #include <unistd.h>
-  #define SOCKET int
-  #define CLOSE_SOCKET(s) close(s)
-  #define IS_VALID_SOCKET(s) ((s) >= 0)
-  #define Sleep(ms) usleep((ms) * 1000)
-#endif
-
 static int wait_for_tls_server(const char *host, int port, int max_retries)
 {
   int i;
-  for (i = 0; i < max_retries; i++)
+  char portstr[16];
+  snprintf(portstr, sizeof(portstr), "%d", port);
+
+  for (i= 0; i < max_retries; i++)
   {
-    SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (IS_VALID_SOCKET(sock))
+    struct addrinfo hints, *res= NULL;
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family= AF_INET;
+    hints.ai_socktype= SOCK_STREAM;
+    if (!getaddrinfo(host, portstr, &hints, &res))
     {
-      struct sockaddr_in addr;
-      memset(&addr, 0, sizeof(addr));
-      addr.sin_family = AF_INET;
-      addr.sin_port = htons((unsigned short)port);
-
-#ifdef WIN32
-      InetPtonA(AF_INET, host, &addr.sin_addr);
-#else
-      inet_pton(AF_INET, host, &addr.sin_addr);
-#endif
-
-      if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0)
+      SOCKET sock= socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+      if (IS_VALID_SOCKET(sock))
       {
+        int rc= connect(sock, res->ai_addr, (int)res->ai_addrlen);
         CLOSE_SOCKET(sock);
-        return OK;
+        if (rc == 0)
+        {
+          freeaddrinfo(res);
+          return OK;
+        }
       }
-      CLOSE_SOCKET(sock);
+      freeaddrinfo(res);
     }
     Sleep(500);
   }
@@ -956,6 +999,12 @@ static int test_cert_ip(MYSQL *my __attribute((unused)))
   char dummy_options[128];
   MYSQL *mysql= mysql_init(NULL);
 
+  if (ma_is_ip_address(tls_dummy_host) == 0)
+  {
+    diag("tls_dummy_host is a name, skipping IP SAN test");
+    return SKIP;
+  }
+
   CHECK_DUMMY_SERVER();
   snprintf(dummy_options, 128, "CMD:create_new=True SAN='IP.1:%s'", tls_dummy_host);
   if (set_tls_dummy_options(dummy_options))
@@ -1212,12 +1261,120 @@ end:
 }
 #endif
 
+static const char *tls_fqdn_host= NULL;
+
+static int tls_fqdn_callback(MARIADB_TLS *ctls, unsigned int flags)
+{
+  MYSQL *mysql= ctls->pvio->mysql;
+  size_t len;
+
+  free(mysql->host);
+  mysql->host= strdup(tls_fqdn_host);
+  flags= MARIADB_TLS_VERIFY_HOST;
+
+  ma_pvio_tls_verify_server_cert(ctls, flags);
+
+  /* resolution needs the dot: verification must not modify mysql->host */
+  len= strlen(mysql->host);
+  if (!len || mysql->host[len - 1] != '.')
+    diag("mysql->host was modified by verification");
+
+  mysql->net.tls_verify_status|= MARIADB_TLS_VERIFY_ERROR;
+  my_set_error(mysql, CR_SSL_CONNECTION_ERROR, SQLSTATE_UNKNOWN,
+               ER(CR_SSL_CONNECTION_ERROR),
+               "Certificate verification aborted.");
+  return 1;
+}
+
+/* returns OK if the host verification flag matches expectation */
+static int fqdn_check(const char *host, my_bool expect_match)
+{
+  MYSQL *mysql= mysql_init(NULL);
+  unsigned int status;
+
+  tls_fqdn_host= host;
+  mysql_ssl_set(mysql, NULL, NULL, NULL, NULL, NULL);
+  set_verify(mysql, 1);
+  mysql_optionsv(mysql, MARIADB_OPT_TLS_VERIFICATION_CALLBACK, tls_fqdn_callback);
+
+  (void)my_test_connect(mysql, tls_dummy_host, "tlsuser", "foo", NULL,
+                        tls_dummy_port, NULL, 0, 0);
+  mariadb_get_infov(mysql, MARIADB_TLS_VERIFY_STATUS, &status);
+  diag("host '%s': status %u", host, status);
+  mysql_close(mysql);
+
+  if (expect_match && (status & MARIADB_TLS_VERIFY_HOST))
+  {
+    diag("'%s' must match the certificate", host);
+    return FAIL;
+  }
+  if (!expect_match && !(status & MARIADB_TLS_VERIFY_HOST))
+  {
+    diag("'%s' must not match the certificate", host);
+    return FAIL;
+  }
+  return OK;
+}
+
+static int test_cert_fqdn_trailing_dot(MYSQL *my __attribute__((unused)))
+{
+  char with_dot[300], opts[300];
+
+  CHECK_DUMMY_SERVER();
+  if (ma_is_ip_address(tls_dummy_host))
+  {
+    diag("set MARIADB_TLS_DUMMY_HOST to a host name, skipping");
+    return SKIP;
+  }
+  snprintf(with_dot, sizeof(with_dot), "%s.", tls_dummy_host);
+  snprintf(opts, sizeof(opts), "CMD:create_new=True commonName='%s'", tls_dummy_host);
+  if (set_tls_dummy_options(opts))
+    return FAIL;
+
+  if (fqdn_check(tls_dummy_host, 1) != OK) return FAIL;  /* baseline */
+  if (fqdn_check(with_dot, 1) != OK)       return FAIL;  /* the feature */
+  return OK;
+}
+
+static int test_cert_fqdn_wrong_name(MYSQL *my __attribute__((unused)))
+{
+  char with_dot[300];
+
+  CHECK_DUMMY_SERVER();
+  if (ma_is_ip_address(tls_dummy_host))
+  {
+    diag("tls_dummy_host is an IP address, skipping");
+    return SKIP;
+  }
+  /* certificate for a different name than the one we connect to */
+  if (set_tls_dummy_options("CMD:create_new=True commonName='other.example'"))
+  {
+    diag("Error when setting TLS options");
+    return FAIL;
+  }
+  snprintf(with_dot, sizeof(with_dot), "%s.", tls_dummy_host);
+
+  if (fqdn_check(tls_dummy_host, 0) != OK)
+  {
+    diag("'%s' must NOT match a certificate for other.example", tls_dummy_host);
+    return FAIL;
+  }
+  if (fqdn_check(with_dot, 0) != OK)
+  {
+    diag("'%s' must NOT match a certificate for other.example", with_dot);
+    return FAIL;
+  }
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
   /* Don't add test above, test_init needs to be run first */
   {"test_conc795", test_conc795, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_start_tls_server", test_start_tls_server, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_init", test_init, TEST_CONNECTION_NONE, 0, NULL, NULL},
   /* Here you can add more tests */
+  {"test_cert_fqdn_trailing_dot", test_cert_fqdn_trailing_dot, TEST_CONNECTION_NEW, 0, NULL, NULL},
+  {"test_cert_fqdn_wrong_name", test_cert_fqdn_wrong_name, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_auth_switch_hostname_mismatch", test_auth_switch_hostname_mismatch, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_cert_ip", test_cert_ip, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_fp_and_verify", test_fp_and_verify, TEST_CONNECTION_NEW, 0, NULL, NULL},
@@ -1259,12 +1416,14 @@ int main(int argc, char **argv)
 
   get_envvars();
 
-  if (!(tls_dummy_host= getenv("MARIADB_TLS_DUMMY_HOST")))
-    tls_dummy_host= (char *)"127.0.0.1";
+if (!(tls_dummy_host= getenv("MARIADB_TLS_DUMMY_HOST")))
+    tls_dummy_host= detect_dummy_host();
+
   if ((dummy_port= getenv("MARIADB_TLS_DUMMY_PORT")))
     tls_dummy_port= atoi(dummy_port);
   if (!tls_dummy_port)
     tls_dummy_port= 50000;
+  diag("TLS dummy server host: %s Port: %d", tls_dummy_host, tls_dummy_port);
 
 
   run_tests(my_tests);

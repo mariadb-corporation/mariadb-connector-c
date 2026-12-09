@@ -57,6 +57,26 @@ unsigned int mariadb_deinitialize_ssl= 1;
 const char *tls_protocol_version[]=
   {"SSLv3", "TLSv1.0", "TLSv1.1", "TLSv1.2", "TLSv1.3", "Unknown"};
 
+
+/* CONC-845: Returns the name to use for SNI and certificate verification.
+   Strips exactly one trailing dot (DNS root label), which is not part of
+   the identity. Returns host itself if nothing needs to change. */
+const char *ma_tls_peer_name(const char *host, char *buf, size_t buf_len)
+{
+  size_t len;
+
+  if (!host)
+    return host;
+  len= strlen(host);
+  /* "." alone, "a.." and names that don't fit are left unchanged */
+  if (len < 2 || host[len - 1] != '.' || host[len - 2] == '.' ||
+      len >= buf_len)
+    return host;
+  memcpy(buf, host, len - 1);
+  buf[len - 1]= 0;
+  return buf;
+}
+
 MARIADB_TLS *ma_pvio_tls_init(MYSQL *mysql)
 {
   MARIADB_TLS *ctls= NULL;

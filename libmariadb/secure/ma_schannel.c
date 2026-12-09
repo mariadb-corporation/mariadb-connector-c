@@ -87,6 +87,7 @@ SECURITY_STATUS ma_schannel_handshake_loop(MARIADB_PVIO *pvio, my_bool InitialRe
   MYSQL *mysql=   pvio->mysql;
   SC_CTX          *sctx= (SC_CTX *)ctls->ssl;
   char            *sni_host= NULL;
+  char            hostbuf[MA_TLS_NAME_MAX];
 
 
   dwSSPIFlags = ISC_REQ_SEQUENCE_DETECT |
@@ -96,8 +97,13 @@ SECURITY_STATUS ma_schannel_handshake_loop(MARIADB_PVIO *pvio, my_bool InitialRe
                 ISC_REQ_ALLOCATE_MEMORY |
                 ISC_REQ_STREAM;
 
-  if (mysql->host && !ma_is_ip_address(mysql->host))
-    sni_host= mysql->host;
+  if (mysql->host)
+  {
+    const char *name= ma_tls_peer_name(mysql->host, hostbuf, sizeof(hostbuf));
+
+    if (!ma_is_ip_address(mysql->host))
+      sni_host= (char *)name;
+  }
 
   /* Allocate data buffer */
   if (!(IoBuffer = malloc(SC_IO_BUFFER_SIZE)))
@@ -292,6 +298,8 @@ SECURITY_STATUS ma_schannel_client_handshake(MARIADB_TLS *ctls)
 
   SecBufferDesc	BufferOut;
   SecBuffer  BuffersOut;
+  char hostbuf[MA_TLS_NAME_MAX];
+  const char *name;
 
   if (!ctls || !ctls->pvio)
     return 1;
@@ -309,9 +317,11 @@ SECURITY_STATUS ma_schannel_client_handshake(MARIADB_TLS *ctls)
   BufferOut.pBuffers= &BuffersOut;
   BufferOut.ulVersion= SECBUFFER_VERSION;
 
+  name= ma_tls_peer_name(pvio->mysql->host, hostbuf, sizeof(hostbuf));
+
   sRet = InitializeSecurityContext(&sctx->CredHdl,
                                     NULL,
-                                    pvio->mysql->host,
+                                    (SEC_CHAR *)name,
                                     SFlags,
                                     0,
                                     SECURITY_NATIVE_DREP,
@@ -508,6 +518,8 @@ unsigned int ma_schannel_verify_certs(MARIADB_TLS *ctls, unsigned int verify_fla
   PCCERT_CONTEXT pServerCert= NULL;
   char errmsg[256];
   HCERTSTORE store= NULL;
+  char hostbuf[MA_TLS_NAME_MAX];
+  const char *name;
   int ret= 0;
 
   if (!crl_file && !crl_path) // backward compatible behavior
@@ -528,10 +540,11 @@ unsigned int ma_schannel_verify_certs(MARIADB_TLS *ctls, unsigned int verify_fla
     goto end;
   }
 
+  name= ma_tls_peer_name(mysql->host, hostbuf, sizeof(hostbuf));
   status = schannel_verify_server_certificate(
       pServerCert,
       store,
-      mysql->host,
+      name,
       verify_flags,
       errmsg, sizeof(errmsg));
 

@@ -21,6 +21,7 @@ enum enum_pvio_tls_type {
 #define PROTOCOL_MAX PROTOCOL_TLS_1_3
 
 #define TLS_VERSION_LENGTH 64
+#define MA_TLS_NAME_MAX 256
 
 #define have_fingerprint(m) \
 ((m)->options.extension) && \
@@ -160,6 +161,7 @@ const char *ma_pvio_tls_get_protocol_version(MARIADB_TLS *ctls);
 int ma_pvio_tls_get_protocol_version_id(MARIADB_TLS *ctls);
 unsigned int ma_tls_get_peer_cert_info(MARIADB_TLS *ctls, unsigned int size);
 void ma_tls_set_connection(MYSQL *mysql);
+const char *ma_tls_peer_name(const char *host, char *buf, size_t buf_len);
 
 /* Function prototypes */
 MARIADB_TLS *ma_pvio_tls_init(MYSQL *mysql);

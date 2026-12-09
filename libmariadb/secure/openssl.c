@@ -570,9 +570,15 @@ void *ma_tls_init(MYSQL *mysql)
     goto error;
 
 #if !defined(OPENSSL_NO_TLSEXT)
-  if (mysql->host && !ma_is_ip_address(mysql->host))
-    if (!SSL_set_tlsext_host_name(ssl, mysql->host))
+  if (mysql->host)
+  {
+    char hostbuf[MA_TLS_NAME_MAX];
+    const char *name;
+
+    name= ma_tls_peer_name(mysql->host, hostbuf, sizeof(hostbuf));
+    if (!ma_is_ip_address(name) && !SSL_set_tlsext_host_name(ssl, name))
       goto error;
+  }
 #endif
 
   if (!SSL_set_app_data(ssl, mysql))
@@ -875,6 +881,11 @@ int ma_tls_verify_server_cert(MARIADB_TLS *ctls, unsigned int verify_flags)
 
   if (verify_flags & MARIADB_TLS_VERIFY_HOST)
   {
+    char hostbuf[MA_TLS_NAME_MAX];
+    const char *name= "test";
+
+    name= ma_tls_peer_name(mysql->host, hostbuf, sizeof(hostbuf));
+
     if (!mysql->host)
     {
       pvio->set_error(mysql, CR_SSL_CONNECTION_ERROR, SQLSTATE_UNKNOWN,
@@ -892,8 +903,8 @@ int ma_tls_verify_server_cert(MARIADB_TLS *ctls, unsigned int verify_flags)
     }
 
   #ifdef HAVE_OPENSSL_CHECK_HOST
-    if (X509_check_host(cert, mysql->host, strlen(mysql->host), 0, 0) != 1
-       && X509_check_ip_asc(cert, mysql->host, 0) != 1)
+    if (X509_check_host(cert, name, strlen(name), 0, 0) != 1
+      && X509_check_ip_asc(cert, name, 0) != 1)
     {
       mysql->net.tls_verify_status|= MARIADB_TLS_VERIFY_HOST;
       goto error;
@@ -928,7 +939,7 @@ int ma_tls_verify_server_cert(MARIADB_TLS *ctls, unsigned int verify_flags)
       goto error;
     }
 
-    if (strcmp(cn_str, mysql->host))
+    if (strcmp(cn_str, name))
     {
       mysql->net.tls_verify_status|= MARIADB_TLS_VERIFY_HOST;
       goto error;

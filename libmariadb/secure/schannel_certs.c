@@ -620,7 +620,7 @@ SECURITY_STATUS schannel_verify_server_certificate(
     {
       FAIL("LocalAlloc() failed");
     }
-    if (MultiByteToWideChar(CP_UTF8, 0, server_name, cchServerName, wserver_name, cchServerName) < 0)
+    if (MultiByteToWideChar(CP_UTF8, 0, server_name, cchServerName, wserver_name, cchServerName) == 0)
     {
       FAIL("MultiByteToWideChar() failed");
     }

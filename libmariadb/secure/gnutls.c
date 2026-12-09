@@ -1211,9 +1211,18 @@ void *ma_tls_init(MYSQL *mysql)
   if ((ssl_error= gnutls_credentials_set(ssl, GNUTLS_CRD_CERTIFICATE, ctx)) < 0)
     goto error;
 
-  if (mysql->host && !ma_is_ip_address(mysql->host))
-    if ((ssl_error = gnutls_server_name_set(ssl, GNUTLS_NAME_DNS, mysql->host, strlen(mysql->host))) < 0)
+  if (mysql->host)
+  {
+    char hostbuf[MA_TLS_NAME_MAX];
+    const char *name;
+
+    name= ma_tls_peer_name(mysql->host, hostbuf, sizeof(hostbuf));
+
+    if (!ma_is_ip_address(name) &&
+        (ssl_error= gnutls_server_name_set(ssl, GNUTLS_NAME_DNS, name,
+                                           strlen(name))) < 0)
       goto error;
+  }
 
   pthread_mutex_unlock(&LOCK_gnutls_config);
   return (void *)ssl;
@@ -1560,6 +1569,8 @@ int ma_tls_verify_server_cert(MARIADB_TLS *ctls, unsigned int flags)
   {
     gnutls_x509_crt_t cert= ma_get_cert(ctls);
     int rc;
+    char hostbuf[MA_TLS_NAME_MAX];
+    const char *name;
 
     if (!cert)
     {
@@ -1570,7 +1581,9 @@ int ma_tls_verify_server_cert(MARIADB_TLS *ctls, unsigned int flags)
       goto end;
     }
 
-    rc= gnutls_x509_crt_check_hostname2(cert, mysql->host, 0);
+    name= ma_tls_peer_name(mysql->host, hostbuf, sizeof(hostbuf));
+
+    rc= gnutls_x509_crt_check_hostname2(cert, name, 0);
     gnutls_x509_crt_deinit(cert);
 
     if (!rc)

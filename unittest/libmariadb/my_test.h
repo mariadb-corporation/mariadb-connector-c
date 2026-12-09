@@ -37,6 +37,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 #ifndef WIN32
 #include <pthread.h>
+#include <netdb.h>
 #else
 #include <io.h>
 #define unlink _unlink
