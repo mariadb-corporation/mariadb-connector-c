@@ -725,7 +725,10 @@ my_bool pvio_socket_connect(MARIADB_PVIO *pvio, MA_PVIO_CINFO *cinfo)
     /* set hints for getaddrinfo */
     memset(&hints, 0, sizeof(hints));
     hints.ai_protocol= IPPROTO_TCP; /* TCP connections only */
-    hints.ai_family= AF_UNSPEC;     /* includes: IPv4, IPv6 or hostname */
+    hints.ai_family= AF_UNSPEC;     /* IPv4 and IPv6, unless the client restricts it */
+    if (cinfo->mysql->options.extension &&
+        cinfo->mysql->options.extension->address_family)
+      hints.ai_family= cinfo->mysql->options.extension->address_family;
     hints.ai_socktype= SOCK_STREAM;
 
     /* if client has multiple interfaces, we will bind socket to given

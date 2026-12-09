@@ -4179,6 +4179,23 @@ mysql_optionsv(MYSQL *mysql,enum mysql_option option, ...)
   case MARIADB_OPT_MAX_COLUMNS:
     mysql->options.extension->max_columns= *(unsigned int *)arg1;
     break;
+  case MARIADB_OPT_NET_ADDRESS_FAMILY:
+    {
+      int family;
+      if (!arg1)
+      {
+        SET_CLIENT_ERROR(mysql, CR_INVALID_PARAMETER_NO, SQLSTATE_UNKNOWN, 0);
+        goto end;
+      }
+      family= *(int *)arg1;
+      if (family != AF_UNSPEC && family != AF_INET && family != AF_INET6)
+      {
+        SET_CLIENT_ERROR(mysql, CR_INVALID_PARAMETER_NO, SQLSTATE_UNKNOWN, 0);
+        goto end;
+      }
+      mysql->options.extension->address_family= family;
+    }
+    break;
   case MARIADB_OPT_TLS_VERIFICATION_CALLBACK:
     if (!arg1)
     {
@@ -4424,6 +4441,10 @@ mysql_get_optionv(MYSQL *mysql, enum mysql_option option, void *arg, ...)
     break;
   case MARIADB_OPT_MAX_COLUMNS:
     *((unsigned int *)arg)= mysql->options.extension->max_columns;
+    break;
+  case MARIADB_OPT_NET_ADDRESS_FAMILY:
+    *((int *)arg)= mysql->options.extension ?
+                   mysql->options.extension->address_family : AF_UNSPEC;
     break;
   default:
     va_end(ap);

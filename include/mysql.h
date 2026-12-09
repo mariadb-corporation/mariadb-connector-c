@@ -266,6 +266,8 @@ extern const char *SQLSTATE_UNKNOWN;
     MARIADB_OPT_BULK_UNIT_RESULTS,
     MARIADB_OPT_TLS_VERIFICATION_CALLBACK,
     MARIADB_OPT_MAX_COLUMNS,
+    /* Restrict getaddrinfo() to AF_UNSPEC, AF_INET, or AF_INET6. */
+    MARIADB_OPT_NET_ADDRESS_FAMILY,
   };
 
   enum mariadb_value {
