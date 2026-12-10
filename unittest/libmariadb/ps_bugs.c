@@ -6586,7 +6586,26 @@ static int test_conc892_1(MYSQL *mysql)
   return OK;
 }
 
+static int test_conc872(MYSQL *mysql)
+{
+  MYSQL_STMT *stmt;
+  int rc;
+
+  if (!(stmt= mysql_stmt_init(mysql))) {
+    diag("can't create statement");
+    return FAIL;
+  }
+
+  rc= mysql_stmt_prepare(stmt, SL(""));
+  FAIL_IF(rc == 0, "Error expected");
+  FAIL_IF(mysql_stmt_errno(stmt) != ER_EMPTY_QUERY, "Expected error ER_EMPTY_QUERY");
+
+  mysql_stmt_close(stmt);
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
+  {"test_conc872", test_conc872, TEST_CONNECTION_NEW, CLIENT_LOCAL_FILES, NULL, NULL},
   {"test_conc892_0", test_conc892_0, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc892_1", test_conc892_1, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc894_0", test_conc894_0, TEST_CONNECTION_NEW, 0, NULL, NULL},

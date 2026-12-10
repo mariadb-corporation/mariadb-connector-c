@@ -492,9 +492,9 @@ mthd_my_send_cmd(MYSQL *mysql,enum enum_server_command command, const char *arg,
   {
     if ((mysql->options.client_flag & CLIENT_LOCAL_FILES) &&
          mysql->options.extension && mysql->extension->auto_local_infile == WAIT_FOR_QUERY &&
-         arg && (*arg == 'l' || *arg == 'L'))
+         arg && length > 0 && (*arg == 'l' || *arg == 'L'))
     {
-      if (strncasecmp(arg, "load", 4) == 0)
+      if (length >= 4 && strncasecmp(arg, "load", 4) == 0)
         mysql->extension->auto_local_infile= ACCEPT_FILE_REQUEST;
     }
   }
