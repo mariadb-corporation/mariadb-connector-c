@@ -2156,6 +2156,9 @@ restart:
     }
   }
 
+  memset(mysql->scramble_buff, 0, sizeof(mysql->scramble_buff));
+  memcpy(mysql->scramble_buff, scramble_data, MIN(scramble_len, SCRAMBLE_LENGTH));
+
   /* Set character set */
   if (mysql->options.charset_name)
     mysql->charset= mysql_find_charset_name(mysql->options.charset_name);
