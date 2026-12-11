@@ -5,6 +5,7 @@
 #include <ma_common.h>
 #include <ma_crypt.h>
 #include <mysql/client_plugin.h>
+#include <ma_session_cache.h>
 
 typedef struct st_mysql_client_plugin_AUTHENTICATION auth_plugin_t;
 static int client_mpvio_write_packet(struct st_plugin_vio*, const uchar*, int);
@@ -126,10 +127,6 @@ static int native_password_auth_client(MYSQL_PLUGIN_VIO *vio, MYSQL *mysql)
 
     if (pkt_len != SCRAMBLE_LENGTH + 1)
       return CR_SERVER_HANDSHAKE_ERR;
-
-    /* save it in MYSQL */
-    memmove(mysql->scramble_buff, pkt, SCRAMBLE_LENGTH);
-    mysql->scramble_buff[SCRAMBLE_LENGTH] = 0;
   }
 
   if (mysql && mysql->passwd[0])
@@ -287,8 +284,9 @@ static int send_client_reply_packet(MCPVIO_EXT *mpvio,
 {
   MYSQL *mysql= mpvio->mysql;
   NET *net= &mysql->net;
-  char *buff, *end;
-  size_t conn_attr_len= (mysql->options.extension) ? 
+  char *buff, *end, *pre_ssl_end, *early_data= NULL;
+  size_t early_data_len= 0;
+  size_t conn_attr_len= (mysql->options.extension) ?
                          mysql->options.extension->connect_attrs_len : 0;
   size_t proxy_header_len= 0;
   char *proxy_header=
@@ -415,84 +413,10 @@ static int send_client_reply_packet(MCPVIO_EXT *mpvio,
     int3store(buff+2, net->max_packet_size);
     end= buff+5;
   }
-#ifdef HAVE_TLS
-  if (mysql->options.ssl_key ||
-      mysql->options.ssl_cert ||
-      mysql->options.ssl_ca ||
-      mysql->options.ssl_capath ||
-      mysql->options.ssl_cipher
-#ifdef CRL_IMPLEMENTED
-      || (mysql->options.extension &&
-       (mysql->options.extension->ssl_crl ||
-        mysql->options.extension->ssl_crlpath))
-#endif
-      )
-    mysql->options.use_ssl= 1;
-  if (mysql->options.use_ssl &&
-      (mysql->client_flag & CLIENT_SSL))
-  {
-    unsigned int verify_flags= 0;
-    /*
-      Send mysql->client_flag, max_packet_size - unencrypted otherwise
-      the server does not know we want to do SSL
-    */
-    if (proxy_header_len)
-    {
-      ma_net_write_buff(net, proxy_header, proxy_header_len);
-      /* Reset proxy header */
-      proxy_header_len= 0;
-      proxy_header= NULL;
-    }
+  /* The rest of the packet is built before the TLS handshake starts,
+     so that it can be sent as early data in ma_pvio_start_ssl() */
+  pre_ssl_end= end;
 
-    if (ma_net_write(net, (unsigned char *)buff, (size_t) (end-buff)) || ma_net_flush(net))
-    {
-      my_set_error(mysql, CR_SERVER_LOST, SQLSTATE_UNKNOWN,
-                          ER(CR_SERVER_LOST_EXTENDED),
-                          "sending connection information to server",
-                          errno);
-      goto error;
-    }
-    mysql->net.tls_verify_status = 0;
-    if (ma_pvio_start_ssl(mysql->net.pvio))
-      goto error;
-
-    verify_flags= MARIADB_TLS_VERIFY_PERIOD;
-
-    /* Don't check for revocation if CRL not provided */
-    if (mysql->options.extension &&
-       (mysql->options.extension->ssl_crl || mysql->options.extension->ssl_crlpath))
-    {
-      verify_flags|= MARIADB_TLS_VERIFY_REVOKED;
-    }
-
-    if (have_fingerprint(mysql))
-    {
-      verify_flags|= MARIADB_TLS_VERIFY_FINGERPRINT;
-    } else {
-      /*
-        Don't check host name on local (non globally resolvable) addresses
-        For local connections, only check CA if CA is given.
-      */
-      if (!is_local_connection(mysql->net.pvio))
-        verify_flags |= MARIADB_TLS_VERIFY_HOST|MARIADB_TLS_VERIFY_TRUST;
-      else if (mysql->options.ssl_ca || mysql->options.ssl_capath)
-        verify_flags |= MARIADB_TLS_VERIFY_TRUST;
-    }
-
-    if (mysql->options.extension->tls_verification_callback(mysql->net.pvio->ctls, verify_flags))
-    {
-      if (mysql->net.tls_verify_status > MARIADB_TLS_VERIFY_AUTO ||
-          (mysql->options.ssl_ca || mysql->options.ssl_capath))
-        goto error;
-      if (!password_and_hashing(mysql, mpvio->plugin))
-        goto error;
-    }
-    /* verification passed or was deferred to the password based proof */
-    CLEAR_CLIENT_ERROR(mysql);
-  }
-#endif /* HAVE_TLS */
-
-  /* This needs to be changed as it's not useful with big packets */
   if (mysql->user && mysql->user[0])
     ma_strmake(end, mysql->user, USERNAME_LENGTH);
   else
@@ -540,7 +464,7 @@ static int send_client_reply_packet(MCPVIO_EXT *mpvio,
 
   end= ma_send_connect_attr(mysql, (unsigned char *)end);
 
-  /* MySQL 8.0: 
+  /* MySQL 8.0:
      If zstd compresson was specified, the server expects
      1 byte for compression level
   */
@@ -556,16 +480,109 @@ static int send_client_reply_packet(MCPVIO_EXT *mpvio,
     *end++= compression_level;
   }
 
-  if (proxy_header_len)
-    ma_net_write_buff(net, proxy_header, proxy_header_len);
-  /* Write authentication package */
-  if (ma_net_write(net, (unsigned char *)buff, (size_t) (end-buff)) || ma_net_flush(net))
+#ifdef HAVE_TLS
+  if (mysql->options.ssl_key ||
+      mysql->options.ssl_cert ||
+      mysql->options.ssl_ca ||
+      mysql->options.ssl_capath ||
+      mysql->options.ssl_cipher
+#ifdef CRL_IMPLEMENTED
+      || (mysql->options.extension &&
+       (mysql->options.extension->ssl_crl ||
+        mysql->options.extension->ssl_crlpath))
+#endif
+      )
+    mysql->options.use_ssl= 1;
+  if (mysql->options.use_ssl && (mysql->client_flag & CLIENT_SSL))
   {
-    my_set_error(mysql, CR_SERVER_LOST, SQLSTATE_UNKNOWN,
-                        ER(CR_SERVER_LOST_EXTENDED),
-                        "sending authentication information",
-                        errno);
-    goto error;
+    unsigned int verify_flags= 0;
+    /*
+      Send mysql->client_flag, max_packet_size - unencrypted otherwise
+      the server does not know we want to do SSL
+    */
+    if (proxy_header_len)
+    {
+      ma_net_write_buff(net, proxy_header, proxy_header_len);
+      /* Reset proxy header */
+      proxy_header_len= 0;
+      proxy_header= NULL;
+    }
+
+    if (ma_net_write(net, (uchar *)buff, (size_t) (pre_ssl_end - buff))
+        || ma_net_flush(net))
+    {
+      my_set_error(mysql, CR_SERVER_LOST, SQLSTATE_UNKNOWN,
+                          ER(CR_SERVER_LOST_EXTENDED),
+                          "sending connection information to server",
+                          errno);
+      goto error;
+    }
+    mysql->net.tls_verify_status = 0;
+
+    /* Early data aren't fully protected by TLS, so only used with
+       password_and_hashing() plugins. */
+    if (password_and_hashing(mysql, mpvio->plugin))
+    {
+      early_data= buff;
+      early_data_len= end - buff;
+    }
+
+    if (ma_pvio_start_ssl(mysql->net.pvio, (uchar*)early_data, early_data_len))
+      goto error;
+
+    verify_flags= MARIADB_TLS_VERIFY_PERIOD;
+
+    /* Don't check for revocation if CRL not provided */
+    if (mysql->options.extension &&
+       (mysql->options.extension->ssl_crl || mysql->options.extension->ssl_crlpath))
+    {
+      verify_flags|= MARIADB_TLS_VERIFY_REVOKED;
+    }
+
+    if (have_fingerprint(mysql))
+    {
+      verify_flags|= MARIADB_TLS_VERIFY_FINGERPRINT;
+    } else {
+      /*
+        Don't check host name on local (non globally resolvable) addresses
+        For local connections, only check CA if CA is given.
+      */
+      if (!is_local_connection(mysql->net.pvio))
+        verify_flags |= MARIADB_TLS_VERIFY_HOST|MARIADB_TLS_VERIFY_TRUST;
+      else if (mysql->options.ssl_ca || mysql->options.ssl_capath)
+        verify_flags |= MARIADB_TLS_VERIFY_TRUST;
+    }
+
+    if (mysql->options.extension->tls_verification_callback(mysql->net.pvio->ctls, verify_flags))
+    {
+      if (mysql->net.tls_verify_status > MARIADB_TLS_VERIFY_AUTO ||
+          (mysql->options.ssl_ca || mysql->options.ssl_capath))
+        goto error;
+      if (!password_and_hashing(mysql, mpvio->plugin))
+        goto error;
+    }
+    /* Need to resent if early data wasn't accepted */
+    if (!ma_tls_early_data_accepted(mysql->net.pvio->ctls))
+      early_data= NULL;
+    /* verification passed or was deferred to the password based proof */
+    CLEAR_CLIENT_ERROR(mysql);
+  }
+#endif /* HAVE_TLS */
+
+  if (!early_data)
+  {
+    if (proxy_header_len)
+      ma_net_write_buff(net, proxy_header, proxy_header_len);
+    /* Write authentication package */
+    if (ma_net_write(net, (uchar *)buff, (size_t) (end - buff))
+        || ma_net_flush(net))
+    {
+      my_set_error(mysql, CR_SERVER_LOST, SQLSTATE_UNKNOWN,
+                          ER(CR_SERVER_LOST_EXTENDED),
+                          "sending authentication information",
+                          errno);
+      goto error;
+    }
   }
   free(buff);
   return 0;
@@ -759,8 +776,15 @@ int run_plugin_auth(MYSQL *mysql, char *data, uint data_len,
   const char    *auth_plugin_name= NULL;
   auth_plugin_t *auth_plugin;
   MCPVIO_EXT    mpvio;
-  ulong		      pkt_length;
+  ulong		pkt_length;
   int           res;
+  uchar         session_key[MA_SHA256_HASH_SIZE];
+
+  if (ma_session_cache_key(mysql, session_key))
+  {
+    SET_CLIENT_ERROR(mysql, CR_OUT_OF_MEMORY, SQLSTATE_UNKNOWN, 0);
+    return 1;
+  }
 
   /* determine the default/initial plugin to use */
   if (mysql->server_capabilities & CLIENT_PLUGIN_AUTH)
@@ -811,11 +835,21 @@ retry:
         : strstr(disabled_plugins, auth_plugin_name) != NULL)
     {
       my_set_error(mysql, CR_PLUGIN_NOT_ALLOWED, SQLSTATE_UNKNOWN, 0, auth_plugin_name);
-      return 1;
+      goto err;
     }
   }
 
   mysql->net.read_pos[0]= 0;
+
+  /*
+    Hand the plugin what it remembered about this account last time, and take
+    back whatever it wants remembered now. A copy either way, so the plugin
+    never touches what is in the cache and the cache is free to drop it.
+  */
+  free(mysql->plugin_data);
+  mysql->plugin_data= ma_session_cache_plugin_data_dup(session_key,
+                                                       auth_plugin->name);
+
   res= auth_plugin->authenticate_user((struct st_plugin_vio *)&mpvio, mysql);
 
   if ((res == CR_ERROR && !mysql->net.buff) ||
@@ -832,7 +866,7 @@ retry:
       if (!mysql->net.last_errno) {
         my_set_error(mysql, CR_UNKNOWN_ERROR, SQLSTATE_UNKNOWN, 0);
       }
-    return 1;
+    goto err;
   }
 
   /* read the OK packet (or use the cached value in mysql->net.read_pos */
@@ -848,7 +882,7 @@ retry:
                           ER(CR_SERVER_LOST_EXTENDED),
                           "reading authorization packet",
                           errno);
-    return 1;
+    goto err;
   }
   if (mysql->net.read_pos[0] == 254)
   {
@@ -879,8 +913,9 @@ retry:
     {
       my_set_error(mysql, CR_SSL_CONNECTION_ERROR, SQLSTATE_UNKNOWN,
                    ER(CR_SSL_CONNECTION_ERROR), "Failed to verify the server certificate");
-      return 1;
+      goto err;
     }
+    mpvio.mysql_change_user= 0;
     goto retry;
   }
   /*
@@ -888,12 +923,12 @@ retry:
     the protocol correctly
   */
   if (mysql->net.read_pos[0] != 0)
-    return 1;
+    goto err;
   if (ma_read_ok_packet(mysql, mysql->net.read_pos + 1, pkt_length))
-    return -1;
+    goto err;
 
   if (!mysql->net.tls_verify_status)
-    return 0;
+    goto ok;
 
   assert(mysql->options.use_ssl);
   assert(!mysql->options.extension->tls_allow_invalid_server_cert);
@@ -914,13 +949,13 @@ retry:
 
     if (!(fplen= ma_tls_get_finger_print(mysql->net.pvio->ctls, MA_HASH_SHA256,
                                          fp, sizeof(fp))))
-      return 1; /* error is already set */
+      goto err; /* error is already set */
 
     if (auth_plugin->hash_password_bin(mysql, buf, &buflen) ||
         !(ctx= ma_hash_new(MA_HASH_SHA256)))
     {
       SET_CLIENT_ERROR(mysql, CR_OUT_OF_MEMORY, SQLSTATE_UNKNOWN, 0);
-      return 1;
+      goto err;
     }
 
     ma_hash_input(ctx, (unsigned char*)buf, buflen);
@@ -931,12 +966,18 @@ retry:
 
     mysql_hex_string(hexdigest, (char*)digest, sizeof(digest));
     if (strcmp(hexdigest, hexsig) == 0)
-      return 0; /* phew. self-signed certificate is validated! */
+      goto ok; /* phew. self-signed certificate is validated! */
   }
 
   my_set_error(mysql, CR_SSL_CONNECTION_ERROR, SQLSTATE_UNKNOWN,
                ER(CR_SSL_CONNECTION_ERROR),
                "Certificate verification failure: The certificate is NOT trusted.");
+err:
+  free(mysql->plugin_data);
+  mysql->plugin_data= 0;
   return 1;
+ok:
+  if (mysql->plugin_data)
+    ma_session_cache_plugin_data_set(session_key, auth_plugin->name, mysql);
+  return 0;
 }
-

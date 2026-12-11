@@ -1,5 +1,5 @@
 /************************************************************************************
-  Copyright (C) 2017, 2022, MariaDB Corporation AB
+  Copyright (C) 2017, 2026, MariaDB plc
 
   This library is free software; you can redistribute it and/or
   modify it under the terms of the GNU Library General Public
@@ -233,7 +233,7 @@ end:
 
 static int auth_caching_sha2_client(MYSQL_PLUGIN_VIO *vio, MYSQL *mysql)
 {
-  unsigned char *packet;
+  unsigned char *packet, scramble[SCRAMBLE_LENGTH];
   int packet_length;
   int rc= CR_ERROR;
 #if !defined(HAVE_GNUTLS)
@@ -271,8 +271,7 @@ static int auth_caching_sha2_client(MYSQL_PLUGIN_VIO *vio, MYSQL *mysql)
   if (packet_length != SCRAMBLE_LENGTH + 1)
     return CR_SERVER_HANDSHAKE_ERR;
 
-  memmove(mysql->scramble_buff, packet, SCRAMBLE_LENGTH);
-  mysql->scramble_buff[SCRAMBLE_LENGTH]= 0;
+  memcpy(scramble, packet, SCRAMBLE_LENGTH);
 
   /* send empty packet if no password was provided */
   if (!mysql->passwd || !mysql->passwd[0])
@@ -288,7 +287,7 @@ static int auth_caching_sha2_client(MYSQL_PLUGIN_VIO *vio, MYSQL *mysql)
   */
   if (ma_sha256_scramble(buf, MA_SHA256_HASH_SIZE,
                          (unsigned char *)mysql->passwd, strlen(mysql->passwd),
-                         (unsigned char *)mysql->scramble_buff, SCRAMBLE_LENGTH))
+                         scramble, SCRAMBLE_LENGTH))
     return CR_ERROR;
 
   if (vio->write_packet(vio, buf, MA_SHA256_HASH_SIZE))
@@ -384,7 +383,7 @@ static int auth_caching_sha2_client(MYSQL_PLUGIN_VIO *vio, MYSQL *mysql)
 
     /* xor password with scramble */
     for (i=0; i < pwlen; i++)
-      passwd[i]^= *(mysql->scramble_buff + i % SCRAMBLE_LENGTH);
+      passwd[i]^= scramble[i % SCRAMBLE_LENGTH];
 
     /* encrypt scrambled password */
 #if defined(HAVE_OPENSSL)

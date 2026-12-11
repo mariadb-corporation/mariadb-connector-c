@@ -1,5 +1,5 @@
 /************************************************************************************
-  Copyright (C) 2014 MariaDB Corporation AB
+  Copyright (C) 2014, 2026 MariaDB plc
 
   This library is free software; you can redistribute it and/or
   modify it under the terms of the GNU Library General Public
@@ -42,6 +42,8 @@
 #include <mysql/client_plugin.h>
 #include <mariadb/ma_io.h>
 #include <ma_hash.h>
+#include <ma_crypt.h>
+#include <ma_session_cache.h>
 
 #ifdef HAVE_NONBLOCK
 #include <mariadb_async.h>
@@ -57,6 +59,99 @@ unsigned int mariadb_deinitialize_ssl= 1;
 const char *tls_protocol_version[]=
   {"SSLv3", "TLSv1.0", "TLSv1.1", "TLSv1.2", "TLSv1.3", "Unknown"};
 
+/* How many sessions of one handshake are kept. Only TLS 1.3 gives more than
+   one, and only in a full handshake, as many as the server's
+   SSL_CTX_set_num_tickets, two by default */
+#define MA_TLS_MAX_RECEIVED_SESSIONS 4
+
+/*
+  Sessions arrive early during the handshake so they are stored in the
+  MARIADB_TLS and only added to the cache once the connection succeeded.
+  Afterwards - with 0-RTT the server sends the session during the normal
+  query traffic - they go straight to the cache.
+*/
+struct st_ma_tls_received_sessions
+{
+  struct
+  {
+    SSL_SESSION *session;
+    time_t not_after;
+  } session[MA_TLS_MAX_RECEIVED_SESSIONS];
+  unsigned int session_count;
+  my_bool authenticated;                        /* session can be cached */
+  uchar key[MA_SHA256_HASH_SIZE];
+};
+
+static MA_TLS_RECEIVED_SESSIONS *ma_tls_received_sessions_new(MYSQL *mysql)
+{
+  MA_TLS_RECEIVED_SESSIONS *rs;
+
+  if (!(rs= (MA_TLS_RECEIVED_SESSIONS *)
+            calloc(1, sizeof(MA_TLS_RECEIVED_SESSIONS))))
+    return NULL;
+
+  if (ma_session_cache_key(mysql, rs->key))
+  {
+    free(rs);
+    return NULL;
+  }
+  return rs;
+}
+
+static void ma_tls_received_sessions_free(MARIADB_TLS *ctls)
+{
+  MA_TLS_RECEIVED_SESSIONS *rs= ctls->received_sessions;
+  unsigned int i;
+
+  /* Sessions still here were not cached, so they belong to a handshake
+     that was not accepted */
+  for (i= 0; i < rs->session_count; i++)
+    ma_tls_session_free(rs->session[i].session);
+
+  free(rs);
+  ctls->received_sessions= NULL;
+}
+
+SSL_SESSION *ma_tls_session_cache_get(MARIADB_TLS *ctls)
+{
+  MA_TLS_RECEIVED_SESSIONS *rs= ctls->received_sessions;
+
+  assert(rs->session_count == 0);
+
+  return ma_tls_session_take(rs->key);
+}
+
+int ma_tls_session_received(MARIADB_TLS *ctls, SSL_SESSION *session,
+                            time_t not_after)
+{
+  MA_TLS_RECEIVED_SESSIONS *rs= ctls->received_sessions;
+
+  if (rs->session_count == MA_TLS_MAX_RECEIVED_SESSIONS)
+    return 1;
+
+  rs->session[rs->session_count].session= session;
+  rs->session[rs->session_count].not_after= not_after;
+  rs->session_count++;
+
+  if (rs->authenticated)
+    ma_pvio_cache_tls_session(ctls->pvio->mysql);
+  return 0;
+}
+
+void ma_pvio_cache_tls_session(MYSQL *mysql)
+{
+  MARIADB_TLS *ctls= mysql->net.pvio->ctls;
+  MA_TLS_RECEIVED_SESSIONS *rs= ctls->received_sessions;
+  unsigned int i;
+
+  rs->authenticated= 1;
+  for (i= 0; i < rs->session_count; i++)
+    ma_tls_session_add(rs->key, rs->session[i].session,
+                       rs->session[i].not_after);
+  rs->session_count= 0;
+}
+
+
 MARIADB_TLS *ma_pvio_tls_init(MYSQL *mysql)
 {
   MARIADB_TLS *ctls= NULL;
@@ -71,10 +166,17 @@ MARIADB_TLS *ma_pvio_tls_init(MYSQL *mysql)
 
   /* register error routine and methods */
   ctls->pvio= mysql->net.pvio;
-  if (!(ctls->ssl= ma_tls_init(mysql)))
+  if (!(ctls->received_sessions= ma_tls_received_sessions_new(mysql)))
   {
     free(ctls);
-    ctls= NULL;
+    return NULL;
+  }
+
+  if (!(ctls->ssl= ma_tls_init(mysql, ctls)))
+  {
+    ma_tls_received_sessions_free(ctls);
+    free(ctls);
+    return NULL;
   }
   return ctls;
 }
@@ -82,9 +184,13 @@ MARIADB_TLS *ma_pvio_tls_init(MYSQL *mysql)
 my_bool ma_pvio_tls_connect(MARIADB_TLS *ctls)
 {
   my_bool rc;
-  
+
   if ((rc= ma_tls_connect(ctls)))
+  {
+    ma_tls_session_clear(ctls->received_sessions->key);
     ma_tls_close(ctls);
+    ma_tls_received_sessions_free(ctls);
+  }
   return rc;
 }
 
@@ -100,7 +206,9 @@ ssize_t ma_pvio_tls_write(MARIADB_TLS *ctls, const uchar* buffer, size_t length)
 
 my_bool ma_pvio_tls_close(MARIADB_TLS *ctls)
 {
-  return ma_tls_close(ctls);
+  my_bool rc= ma_tls_close(ctls);
+  ma_tls_received_sessions_free(ctls);
+  return rc;
 }
 
 int ma_pvio_tls_verify_server_cert(MARIADB_TLS *ctls, unsigned int flags)

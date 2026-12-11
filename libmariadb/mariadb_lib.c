@@ -1,7 +1,6 @@
 /************************************************************************************
-    Copyright (C) 2000, 2012 MySQL AB & MySQL Finland AB & TCX DataKonsult AB,
-                 Monty Program AB
-                  2013, 2022 MariaDB Corporation AB
+    Copyright (C) 2000, 2012 MySQL AB & MySQL Finland AB & TCX DataKonsult AB, Monty Program AB
+    Copyright (C) 2013, 2026 MariaDB plc
 
    This library is free software; you can redistribute it and/or
    modify it under the terms of the GNU Library General Public
@@ -72,6 +71,7 @@
 #include <ma_pvio.h>
 #ifdef HAVE_TLS
 #include <ma_tls.h>
+#include <ma_session_cache.h>
 #endif
 #include <mysql/client_plugin.h>
 #ifdef _WIN32
@@ -2156,6 +2156,9 @@ restart:
     }
   }
 
+  memset(mysql->scramble_buff, 0, sizeof(mysql->scramble_buff));
+  memcpy(mysql->scramble_buff, scramble_data, MIN(scramble_len, SCRAMBLE_LENGTH));
+
   /* Set character set */
   if (mysql->options.charset_name)
     mysql->charset= mysql_find_charset_name(mysql->options.charset_name);
@@ -2180,6 +2183,12 @@ restart:
 
   /* restore max_packet_size */
   mysql->net.max_packet_size= save_max_allowed_packet;
+
+#ifdef HAVE_TLS
+  /* The connection is authenticated, its sessions may be reused */
+  if (mysql->net.pvio->ctls)
+    ma_pvio_cache_tls_session(mysql);
+#endif
 
   if (mysql->client_flag & CLIENT_COMPRESS ||
       mysql->client_flag & CLIENT_ZSTD_COMPRESSION)
@@ -3996,7 +4005,7 @@ mysql_optionsv(MYSQL *mysql,enum mysql_option option, ...)
 
       if (!ma_hashtbl_inited(&mysql->options.extension->userdata))
       {
-        if (_ma_hashtbl_init(&mysql->options.extension->userdata,
+        if (ma_hashtbl_init(&mysql->options.extension->userdata,
                        0, 0, 0, ma_get_hash_keyval, ma_int_hash_free, 0))
         {
           SET_CLIENT_ERROR(mysql, CR_OUT_OF_MEMORY, SQLSTATE_UNKNOWN, 0);
@@ -4062,7 +4071,7 @@ mysql_optionsv(MYSQL *mysql,enum mysql_option option, ...)
 
       if (!ma_hashtbl_inited(&mysql->options.extension->connect_attrs))
       {
-        if (_ma_hashtbl_init(&mysql->options.extension->connect_attrs,
+        if (ma_hashtbl_init(&mysql->options.extension->connect_attrs,
                        0, 0, 0, ma_get_hash_keyval, ma_int_hash_free, 0))
         {
           SET_CLIENT_ERROR(mysql, CR_OUT_OF_MEMORY, SQLSTATE_UNKNOWN, 0);
@@ -4393,7 +4402,7 @@ mysql_get_optionv(MYSQL *mysql, enum mysql_option option, void *arg, ...)
     *((my_bool *)arg)= mysql->options.extension ? mysql->options.extension->read_only : 0;
     break;
   case MARIADB_OPT_USERDATA:
-    /* nysql_get_optionv(mysql, MARIADB_OPT_USERDATA, key, value) */
+    /* mysql_get_optionv(mysql, MARIADB_OPT_USERDATA, key, value) */
     {
       uchar *p;
       void *data= va_arg(ap, void *);
@@ -4733,6 +4742,7 @@ static void mysql_once_init()
     mysql_init_ps_subsystem();
 #ifdef HAVE_TLS
   ma_tls_start(0, 0);
+  ma_session_cache_init();
 #endif
   ignore_sigpipe();
   mysql_client_init = 1;
@@ -4779,6 +4789,8 @@ void STDCALL mysql_server_end(void)
   if (ma_init_done)
     ma_end(0);
 #ifdef HAVE_TLS
+  /* before the TLS library goes down - the cache owns TLS sessions */
+  ma_session_cache_deinit();
   ma_pvio_tls_end();
 #endif
   mysql_client_init= 0;
