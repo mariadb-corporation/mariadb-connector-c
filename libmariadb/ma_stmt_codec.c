@@ -987,9 +987,9 @@ static void convert_from_double(MYSQL_BIND *r_param, const MYSQL_FIELD *field, d
     break;
     case MYSQL_TYPE_FLOAT:
     {
-      float fval= (float)val;
+      const float fval= (float)val;
       memcpy(buf, &fval, sizeof(float));
-      *r_param->error= (*(float*)buf != fval);
+      *r_param->error= ((double)fval != val);
       r_param->buffer_length= 4;
     }
     break;
