@@ -520,8 +520,23 @@ ulong ma_net_read(NET *net)
         /* check if we have last package (special case: zero length) */
         if (!packet_length)
         {
-          current+= 4; /* length + sequence_id,
-                          no more data will follow */
+          if (is_multi_packet)
+          {
+            /* Empty last packet of a multi packet (the previous packet
+               had exactly MAX_PACKET_LENGTH bytes): remove its header,
+               like it is done for non empty continuation packets, so
+               that current points behind the data of the logical packet
+               and the saved character is restored at the position it
+               was taken from. */
+            memmove(net->buff + current,
+                    net->buff + current + 4,
+                    buffer_length - current - 4);
+            buffer_length-= 4;
+            is_multi_packet= 0;
+          }
+          else
+            current+= 4; /* length + sequence_id,
+                            no more data will follow */
           break;
         }
         if (packet_length + 4 <= buffer_length - current)
@@ -535,7 +550,7 @@ ulong ma_net_read(NET *net)
             /* remove packet_header */
             memmove(net->buff + current,
                 net->buff + current + 4,
-                buffer_length - current);
+                buffer_length - current - 4);
             buffer_length-= 4;
             current+= packet_length;
           }
@@ -551,7 +566,8 @@ ulong ma_net_read(NET *net)
           {
             memmove(net->buff, net->buff + start,
                 buffer_length - start);
-            /* decrease buflen*/
+            /* decrease buflen and current */
+            current-= start;
             buffer_length-= start;
             start= 0;
           }
@@ -584,8 +600,6 @@ ulong ma_net_read(NET *net)
     net->remain_in_buf= (unsigned long)(buffer_length - current);
     net->read_pos= net->buff + start + 4;
     len= current - start - 4;
-    if (is_multi_packet)
-      len-= 4;
     net->save_char= net->read_pos[len];	/* Must be saved */
     net->read_pos[len]=0;		/* Safeguard for mysql_use_result */
   }

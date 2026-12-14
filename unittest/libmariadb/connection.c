@@ -2886,6 +2886,130 @@ static int test_conc893(MYSQL *setup)
   return OK;
 }
 
+/* row packet = 0xFFFFFF (MAX_PACKET_LENGTH) when the single value is
+   16777211 bytes: 4 bytes length-encoded prefix + value */
+#define MAXPKT_VALUE 16777211UL
+
+static int run_maxpacket_query(MYSQL *mysql, unsigned long n, char *ref)
+{
+  char query[256];
+  MYSQL_RES *res;
+  MYSQL_ROW row;
+  unsigned long *len;
+  int rc;
+
+  snprintf(query, sizeof(query),
+           "SELECT REPEAT('b', 10) UNION ALL SELECT REPEAT('a', %lu) "
+           "UNION ALL SELECT 'tail1' UNION ALL SELECT 'tail2'", n);
+  rc= mysql_query(mysql, query);
+  check_mysql_rc(rc, mysql);
+  res= mysql_store_result(mysql);
+  FAIL_IF(!res, "Invalid result set");
+
+  row= mysql_fetch_row(res); len= mysql_fetch_lengths(res);
+  FAIL_IF(!row || len[0] != 10, "wrong first row");
+  row= mysql_fetch_row(res); len= mysql_fetch_lengths(res);
+  FAIL_IF(!row || len[0] != n || memcmp(row[0], ref, n), "wrong big row");
+  row= mysql_fetch_row(res); len= mysql_fetch_lengths(res);
+  FAIL_IF(!row || len[0] != 5 || memcmp(row[0], "tail1", 5), "wrong row after big packet");
+  row= mysql_fetch_row(res); len= mysql_fetch_lengths(res);
+  FAIL_IF(!row || len[0] != 5 || memcmp(row[0], "tail2", 5), "wrong last row");
+  FAIL_IF(mysql_fetch_row(res), "unexpected extra row");
+  mysql_free_result(res);
+  return OK;
+}
+
+static int test_conc885(MYSQL *mysql_def)
+{
+  unsigned long n, old_max= 0, need= 64UL * 1024 * 1024;
+  my_bool changed= 0;
+  int rc, result= FAIL;
+  int compress;
+  char *ref= NULL;
+  MYSQL_RES *res;
+  MYSQL_ROW row;
+
+  rc= mysql_query(mysql_def, "SELECT @@global.max_allowed_packet");
+  check_mysql_rc(rc, mysql_def);
+  res= mysql_store_result(mysql_def);
+  row= mysql_fetch_row(res);
+  old_max= strtoul(row[0], NULL, 10);
+  mysql_free_result(res);
+
+  if (old_max < need)
+  {
+    if (mysql_query(mysql_def, "SET GLOBAL max_allowed_packet=67108864"))
+    {
+      diag("Can't set max_allowed_packet: %s", mysql_error(mysql_def));
+      return SKIP;
+    }
+    changed= 1;
+  }
+
+  ref= malloc(MAXPKT_VALUE + 8);
+  if (!ref)
+    goto end;
+  memset(ref, 'a', MAXPKT_VALUE + 8);
+
+  FAIL_IF(!ref, "Out of memory");
+  memset(ref, 'a', MAXPKT_VALUE + 8);
+
+  for (compress= 0; compress < 2; compress++)
+  {
+    MYSQL *mysql= mysql_init(NULL);
+    MYSQL_RES *res;
+    MYSQL_ROW row;
+
+    if (!my_test_connect(mysql, hostname, username, password, schema, port,
+                         socketname, compress ? CLIENT_COMPRESS : 0))
+    {
+      diag("connect failed: %s", mysql_error(mysql));
+      mysql_close(mysql); free(ref);
+      return FAIL;
+    }
+
+    diag("compressed: %d", mysql->net.compress);
+
+    rc= mysql_query(mysql, "SELECT @@max_allowed_packet");
+    check_mysql_rc(rc, mysql);
+    res= mysql_store_result(mysql);
+    if (!res)
+      diag("errno=%u sqlstate=%s error=%s", mysql_errno(mysql),
+           mysql_sqlstate(mysql), mysql_error(mysql));
+    FAIL_IF(!res, "Invalid result set");
+    row= mysql_fetch_row(res);
+    if (strtoul(row[0], NULL, 10) < MAXPKT_VALUE + 16)
+    {
+      diag("max_allowed_packet too small, skipping");
+      mysql_free_result(res); mysql_close(mysql); free(ref);
+      return SKIP;
+    }
+    mysql_free_result(res);
+
+    /* packet sizes: MAX-2, MAX-1, MAX (needs trailing empty packet), MAX+1, MAX+2 */
+    for (n= MAXPKT_VALUE - 2; n <= MAXPKT_VALUE + 2; n++)
+    {
+      diag("compress=%d value length=%lu (row packet=%lu)", compress, n, n + 4);
+      if (run_maxpacket_query(mysql, n, ref) != OK)
+      {
+        mysql_close(mysql); free(ref);
+        FAIL_IF(1, "failure around maximum packet length");
+      }
+    }
+    mysql_close(mysql);
+  }
+  result= OK;
+
+end:
+  free(ref);
+  if (changed)
+  {
+    char q[64];
+    snprintf(q, sizeof(q), "SET GLOBAL max_allowed_packet=%lu", old_max);
+    mysql_query(mysql_def, q);
+  }
+  return result;
+}
 
 struct my_tests_st my_tests[] = {
 #ifdef WIN32
@@ -2895,6 +3019,7 @@ struct my_tests_st my_tests[] = {
 #ifdef HAVE_test_conc748
   {"test_conc748", test_conc748, TEST_CONNECTION_NONE, 0, NULL, NULL},
 #endif
+  {"test_conc885", test_conc885, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
   {"test_conc893", test_conc893, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
   {"test_conc895", test_conc895, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_conc897", test_conc897, TEST_CONNECTION_NONE, 0, NULL, NULL},
