@@ -6604,7 +6604,97 @@ static int test_conc872(MYSQL *mysql)
   return OK;
 }
 
+/* CONC-902: execute after the number of result columns changed.
+   The statement must adopt the new column definitions, since the server
+   doesn't send them again with the next execute (metadata cache). */
+static int test_conc902(MYSQL *mysql)
+{
+  MYSQL_STMT *stmt;
+  MYSQL_RES *res;
+  MYSQL_FIELD *fields;
+  MYSQL_BIND bind[2];
+  my_bool is_null[2]= {0, 0};
+  int rc, i, a= 0, b= 0;
+
+  rc= mysql_query(mysql, "DROP TABLE IF EXISTS t_new_metadata");
+  check_mysql_rc(rc, mysql);
+  rc= mysql_query(mysql, "CREATE TABLE t_new_metadata (a INT)");
+  check_mysql_rc(rc, mysql);
+  rc= mysql_query(mysql, "INSERT INTO t_new_metadata VALUES (1)");
+  check_mysql_rc(rc, mysql);
+
+  stmt= mysql_stmt_init(mysql);
+  FAIL_IF(!stmt, "mysql_stmt_init failed");
+  rc= mysql_stmt_prepare(stmt, SL("SELECT * FROM t_new_metadata"));
+  check_stmt_rc(rc, stmt);
+
+  rc= mysql_stmt_execute(stmt);
+  check_stmt_rc(rc, stmt);
+  FAIL_IF(mysql_stmt_field_count(stmt) != 1, "Expected 1 column");
+  rc= mysql_stmt_store_result(stmt);
+  check_stmt_rc(rc, stmt);
+  rc= mysql_stmt_free_result(stmt);
+  check_stmt_rc(rc, stmt);
+
+  rc= mysql_query(mysql, "ALTER TABLE t_new_metadata ADD b INT");
+  check_mysql_rc(rc, mysql);
+
+  /* The first execute reports the changed metadata ... */
+  rc= mysql_stmt_execute(stmt);
+  FAIL_IF(!rc, "Expected an error: the number of columns changed");
+  FAIL_IF(mysql_stmt_errno(stmt) != CR_NEW_STMT_METADATA,
+          "Expected CR_NEW_STMT_METADATA");
+  /* ... and the statement must already have the new definitions, since the
+     server won't send them again */
+  if (mysql_stmt_field_count(stmt) != 2)
+  {
+    diag("field count is %u, expected 2", mysql_stmt_field_count(stmt));
+    mysql_stmt_close(stmt);
+    FAIL_IF(1, "Statement didn't adopt the new column definitions");
+  }
+
+  /* Executing again must now succeed, whether or not the server sends the
+     column definitions (debug builds failed an assertion here) */
+  for (i= 0; i < 3; i++)
+  {
+    rc= mysql_stmt_execute(stmt);
+    check_stmt_rc(rc, stmt);
+  }
+
+  res= mysql_stmt_result_metadata(stmt);
+  FAIL_IF(!res, "No result metadata");
+  FAIL_IF(mysql_num_fields(res) != 2, "Expected 2 fields");
+  fields= mysql_fetch_fields(res);
+  FAIL_IF(strcmp(fields[0].name, "a") || strcmp(fields[1].name, "b"),
+          "Wrong column names");
+  mysql_free_result(res);
+
+  /* The result buffers have to be bound again */
+  memset(bind, 0, sizeof(bind));
+  bind[0].buffer_type= MYSQL_TYPE_LONG;
+  bind[0].buffer= &a;
+  bind[0].is_null= &is_null[0];
+  bind[1].buffer_type= MYSQL_TYPE_LONG;
+  bind[1].buffer= &b;
+  bind[1].is_null= &is_null[1];
+  rc= mysql_stmt_bind_result(stmt, bind);
+  check_stmt_rc(rc, stmt);
+
+  rc= mysql_stmt_fetch(stmt);
+  check_stmt_rc(rc, stmt);
+  FAIL_IF(a != 1 || is_null[0], "Wrong value for column a");
+  FAIL_IF(!is_null[1], "Column b should be NULL");
+  rc= mysql_stmt_fetch(stmt);
+  FAIL_IF(rc != MYSQL_NO_DATA, "Expected end of result set");
+
+  mysql_stmt_close(stmt);
+  rc= mysql_query(mysql, "DROP TABLE t_new_metadata");
+  check_mysql_rc(rc, mysql);
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
+  {"test_conc902", test_conc902, TEST_CONNECTION_NEW, CLIENT_LOCAL_FILES, NULL, NULL},
   {"test_conc872", test_conc872, TEST_CONNECTION_NEW, CLIENT_LOCAL_FILES, NULL, NULL},
   {"test_conc892_0", test_conc892_0, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc892_1", test_conc892_1, TEST_CONNECTION_NEW, 0, NULL, NULL},

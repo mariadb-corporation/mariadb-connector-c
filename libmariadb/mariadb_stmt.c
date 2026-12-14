@@ -2137,6 +2137,79 @@ static int madb_alloc_stmt_fields(MYSQL_STMT *stmt)
   return(0);
 }
 
+/* Duplicate a string into the root; *failed is set if the allocation fails */
+static char *ma_dup_field_str(MA_MEM_ROOT *root, const char *src, my_bool *failed)
+{
+  char *dst;
+  if (!src)
+    return NULL;
+  if (!(dst= ma_strdup_root(root, src)))
+    *failed= 1;
+  return dst;
+}
+
+/*
+  Returns 1 on out of memory; the statement then has no column
+  definitions (field_count 0) and must be prepared again.
+*/
+static my_bool ma_stmt_adopt_metadata(MYSQL_STMT *stmt)
+{
+  MYSQL *mysql= stmt->mysql;
+  MA_MEM_ROOT *root=
+    &((MADB_STMT_EXTENSION *)stmt->extension)->fields_ma_alloc_root;
+  unsigned int i, count= mysql->field_count;
+  my_bool failed= 0;
+
+  if (!count || !mysql->fields)
+    return 0;
+
+  /* Free first, and clear the pointers so that a failure below can't
+     leave dangling ones behind */
+  ma_free_root(root, MYF(0));
+  stmt->bind= NULL;
+  stmt->fields= NULL;
+  stmt->field_count= 0;
+  stmt->bind_result_done= 0;
+
+  if (!(stmt->bind= (MYSQL_BIND *)ma_alloc_root(root, sizeof(MYSQL_BIND) * count)) ||
+      !(stmt->fields= (MYSQL_FIELD *)ma_alloc_root(root, sizeof(MYSQL_FIELD) * count)))
+  {
+    stmt->bind= NULL;
+    stmt->fields= NULL;
+    return 1;
+  }
+  memset(stmt->bind, 0, sizeof(MYSQL_BIND) * count);
+
+  for (i= 0; i < count; i++)
+  {
+    MYSQL_FIELD *sf= &stmt->fields[i], *mf= &mysql->fields[i];
+
+    /* copies the numeric members and the *_length members; the pointers
+       are replaced below, since mysql->fields is overwritten by the
+       next statement */
+    memcpy(sf, mf, sizeof(MYSQL_FIELD));
+
+    sf->db=        ma_dup_field_str(root, mf->db, &failed);
+    sf->table=     ma_dup_field_str(root, mf->table, &failed);
+    sf->org_table= ma_dup_field_str(root, mf->org_table, &failed);
+    sf->name=      ma_dup_field_str(root, mf->name, &failed);
+    sf->org_name=  ma_dup_field_str(root, mf->org_name, &failed);
+    sf->catalog=   ma_dup_field_str(root, mf->catalog, &failed);
+    sf->def=       ma_dup_field_str(root, mf->def, &failed);
+    sf->extension= mf->extension ?
+                   ma_field_extension_deep_dup(root, mf->extension) : NULL;
+    if (failed || (mf->extension && !sf->extension))
+    {
+      ma_free_root(root, MYF(0));
+      stmt->bind= NULL;
+      stmt->fields= NULL;
+      return 1;
+    }
+  }
+  stmt->field_count= count;   /* last, so a failure leaves it at 0 */
+  return 0;
+}
+
 int mthd_stmt_read_execute_response(MYSQL_STMT *stmt)
 {
   MYSQL *mysql= stmt->mysql;
@@ -2159,15 +2232,21 @@ int mthd_stmt_read_execute_response(MYSQL_STMT *stmt)
         Column info was not sent by server, copy
         from stmt->fields
       */
-      assert(stmt->fields);
+      if (!stmt->fields)
+      {
+        stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, 0);
+        return 1;
+      }
       /*
          Too bad, C/C resets stmt->field_count to 0
          before reading SP output variables result sets.
       */
       if(!stmt->field_count)
         stmt->field_count = mysql->field_count;
-      else
-        assert(mysql->field_count == stmt->field_count);
+      else if (mysql->field_count != stmt->field_count) {
+        stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, 0);
+        return 1;
+      }
       mysql->fields= ma_duplicate_resultset_metadata(
           stmt->fields, stmt->field_count, &mysql->field_alloc);
       if (!mysql->fields)
@@ -2212,48 +2291,10 @@ int mthd_stmt_read_execute_response(MYSQL_STMT *stmt)
     if (!stmt->field_count ||
         mysql->server_status & SERVER_MORE_RESULTS_EXIST) /* fix for ps_bug: test_misc */
     {
-      MA_MEM_ROOT *fields_ma_alloc_root=
-                  &((MADB_STMT_EXTENSION *)stmt->extension)->fields_ma_alloc_root;
-      uint i;
-
-      ma_free_root(fields_ma_alloc_root, MYF(0));
-      if (!(stmt->bind= (MYSQL_BIND *)ma_alloc_root(fields_ma_alloc_root,
-              sizeof(MYSQL_BIND) * mysql->field_count)) ||
-          !(stmt->fields= (MYSQL_FIELD *)ma_alloc_root(fields_ma_alloc_root,
-              sizeof(MYSQL_FIELD) * mysql->field_count)))
+      if (ma_stmt_adopt_metadata(stmt))
       {
         stmt_set_error(stmt, CR_OUT_OF_MEMORY, SQLSTATE_UNKNOWN, 0);
         return(1);
-      }
-      memset(stmt->bind, 0, sizeof(MYSQL_BIND) * mysql->field_count);
-      stmt->field_count= mysql->field_count;
-
-      for (i=0; i < stmt->field_count; i++)
-      {
-        memcpy(&stmt->fields[i], &mysql->fields[i], sizeof(MYSQL_FIELD));
-
-        /* since  all pointers will be incorrect if another statement will
-           be executed, so we need to allocate memory and copy the
-           information */
-        if (mysql->fields[i].db)
-          stmt->fields[i].db= ma_strdup_root(fields_ma_alloc_root, mysql->fields[i].db);
-        if (mysql->fields[i].table)
-          stmt->fields[i].table= ma_strdup_root(fields_ma_alloc_root, mysql->fields[i].table);
-        if (mysql->fields[i].org_table)
-          stmt->fields[i].org_table= ma_strdup_root(fields_ma_alloc_root, mysql->fields[i].org_table);
-        if (mysql->fields[i].name)
-          stmt->fields[i].name= ma_strdup_root(fields_ma_alloc_root, mysql->fields[i].name);
-        if (mysql->fields[i].org_name)
-          stmt->fields[i].org_name= ma_strdup_root(fields_ma_alloc_root, mysql->fields[i].org_name);
-        if (mysql->fields[i].catalog)
-          stmt->fields[i].catalog= ma_strdup_root(fields_ma_alloc_root, mysql->fields[i].catalog);
-        if (mysql->fields[i].def)
-          stmt->fields[i].def= ma_strdup_root(fields_ma_alloc_root, mysql->fields[i].def);
-        stmt->fields[i].extension=
-                mysql->fields[i].extension ?
-                ma_field_extension_deep_dup(fields_ma_alloc_root,
-                                            mysql->fields[i].extension) :
-                NULL;
       }
     }
 
@@ -2307,6 +2348,11 @@ int mthd_stmt_read_execute_response(MYSQL_STMT *stmt)
     } else
     {
       /* table was altered, see test_wl4166_2  */
+      if (ma_stmt_adopt_metadata(stmt))
+      {
+        stmt_set_error(stmt, CR_OUT_OF_MEMORY, SQLSTATE_UNKNOWN, 0);
+        return(1);
+      }
       stmt_set_error(stmt, CR_NEW_STMT_METADATA, SQLSTATE_UNKNOWN, 0);
       return(1);
     }
