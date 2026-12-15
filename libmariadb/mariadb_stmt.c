@@ -571,6 +571,13 @@ int mthd_stmt_fetch_to_bind(MYSQL_STMT *stmt, unsigned char *row, ulong length)
 
       /* CONC-820: 2. Check if length exceeds max. lengths */
       switch (stmt->fields[i].type) {
+        case MYSQL_TYPE_YEAR:
+          if (field->length > 4) {
+            snprintf(errmsg, sizeof(errmsg) - 1, "Malformed packet: length in column %d is %lu, while maximum display length for MYSQL_TYPE_YEAR is 4 bytes.", i, field->length);
+            stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, errmsg);
+            return MYSQL_DATA_MALFORMED;
+          }
+          break;
         case MYSQL_TYPE_TINY:
         case MYSQL_TYPE_SHORT:
         case MYSQL_TYPE_INT24:
