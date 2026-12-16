@@ -6825,7 +6825,10 @@ static int test_conc903(MYSQL *mysql)
   unsigned long first, second, fresh;
   int rc;
 
-  rc= mysql_query(mysql, "CREATE OR REPLACE TABLE t_conc903 "
+  rc= mysql_query(mysql, "DROP TABLE IF EXISTS t_conc903");
+  check_mysql_rc(rc, mysql);
+
+  rc= mysql_query(mysql, "CREATE TABLE t_conc903 "
                          "(id INT PRIMARY KEY, c VARCHAR(100))");
   check_mysql_rc(rc, mysql);
   rc= mysql_query(mysql, "INSERT INTO t_conc903 VALUES "
