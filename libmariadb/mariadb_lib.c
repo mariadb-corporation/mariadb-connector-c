@@ -982,8 +982,10 @@ my_bool _mariadb_set_conf_option(MYSQL *mysql, const char *config_option, const 
                     break;
                 case MARIADB_OPTION_SIZET:
                     val_sizet= 0;
-                    if (config_value && ma_parse_size(config_value, &val_sizet))
+                    if (config_value && ma_parse_size(config_value, &val_sizet)) {
+                      free(mutable_option);
                       return 1;
+                    }
                     option_val= &val_sizet;
                     break;
                 case MARIADB_OPTION_STR:
