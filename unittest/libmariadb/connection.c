@@ -2778,7 +2778,60 @@ error:
   return ret;
 }
 
+static int check_size_opt(const char *val, size_t expected)
+{
+  const char *fname= "conc_size_opt.cnf";
+  size_t got= 0;
+  FILE *f= fopen(fname, "w");
+  MYSQL *m;
+
+  FAIL_IF(!f, "cannot create option file");
+  fprintf(f, "[client]\nmax_allowed_packet=%s\n", val);
+  fclose(f);
+
+  m= mysql_init(NULL);
+  mysql_options(m, MYSQL_READ_DEFAULT_FILE, fname);
+  mysql_options(m, MYSQL_READ_DEFAULT_GROUP, "client");
+  if (!my_test_connect(m, hostname, username, password, schema,
+                       port, socketname, 0, 1))
+  {
+    diag("connect failed: %s", mysql_error(m));
+    mysql_close(m);
+    remove(fname);
+    return FAIL;
+  }
+  FAIL_IF(mysql_get_optionv(m, MYSQL_OPT_MAX_ALLOWED_PACKET, &got),
+          "mysql_get_optionv failed");
+  /* the connection must still be usable (the Postfix symptom) */
+  FAIL_IF(mysql_set_character_set(m, "utf8mb4"), mysql_error(m));
+  mysql_close(m);
+  remove(fname);
+  diag("max_allowed_packet=%s -> %lu", val, (unsigned long) got);
+  FAIL_IF(got != expected, "unexpected max_allowed_packet value");
+  return OK;
+}
+
+static int test_conc912(MYSQL *unused __attribute__((unused)))
+{
+  size_t def= 0;
+  MYSQL *m= mysql_init(NULL);
+
+  mysql_get_optionv(m, MYSQL_OPT_MAX_ALLOWED_PACKET, &def);
+  mysql_close(m);
+
+  /* valid values */
+  if (check_size_opt("64M", 64UL << 20) || check_size_opt("64m", 64UL << 20) ||
+      check_size_opt("1K", 1024)        || check_size_opt("4096", 4096))
+    return FAIL;
+  /* invalid values must leave the default untouched */
+  if (check_size_opt("64X", def) || check_size_opt("-1", def) ||
+      check_size_opt("", def)    || check_size_opt("1.5M", def))
+    return FAIL;
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
+  {"test_conc912", test_conc912, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
 #ifdef WIN32
   {"test_conc760", test_conc760, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
 #endif

@@ -891,6 +891,51 @@ static my_bool options_add_initcommand(struct st_mysql_options *options,
   return 0;
 }
 
+/* CONC-913: Parse a size with optional K/M/G suffix (case-insensitive).
+   Returns 0 on success, 1 on invalid input or overflow. */
+static int ma_parse_size(const char *str, size_t *res)
+{
+  char *end;
+  unsigned long long val;
+  unsigned int shift= 0;
+
+  if (!str || !*str || *str == '-')
+    return 1;
+  errno= 0;
+  val= strtoull(str, &end, 10);
+  if (errno || end == str)
+    return 1;
+  switch (*end) {
+    case 0:
+      break;
+    case 'k':
+    case 'K':
+      shift= 10;
+      end++;
+      break;
+    case 'm':
+    case 'M':
+      shift= 20;
+      end++;
+      break;
+    case 'g':
+    case 'G':
+      shift= 30; end++; break;
+    default:
+      return 1;
+  }
+
+  if (*end) /* trailing garbage */
+    return 1;
+  if (shift && val > (ULLONG_MAX >> shift))
+    return 1;
+  val<<= shift;
+  if (val > (unsigned long long) SIZE_MAX)
+    return 1;
+  *res= (size_t) val;
+  return 0;
+}
+
 my_bool _mariadb_set_conf_option(MYSQL *mysql, const char *config_option, const char *config_value)
 {
     if (config_option)
@@ -936,10 +981,10 @@ my_bool _mariadb_set_conf_option(MYSQL *mysql, const char *config_option, const 
                     option_val = &val_int;
                     break;
                 case MARIADB_OPTION_SIZET:
-                    val_sizet = 0;
-                    if (config_value)
-                        val_sizet = strtol(config_value, NULL, 10);
-                    option_val = &val_sizet;
+                    val_sizet= 0;
+                    if (config_value && ma_parse_size(config_value, &val_sizet))
+                      return 1;
+                    option_val= &val_sizet;
                     break;
                 case MARIADB_OPTION_STR:
                     if (config_value && !config_value[0])
