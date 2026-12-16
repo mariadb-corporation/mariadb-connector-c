@@ -91,6 +91,7 @@ struct st_mysql_options_extension {
   int (*tls_verification_callback)(MARIADB_TLS *ctls, unsigned int flags);
   unsigned char zstd_compression_level;
   unsigned int max_columns;
+  int net_addr_type; /* enum mariadb_net_addr_type */
 };
 
 typedef struct st_connection_handler
