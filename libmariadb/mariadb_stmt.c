@@ -2237,32 +2237,39 @@ int mthd_stmt_read_execute_response(MYSQL_STMT *stmt)
 
   if (!ret && mysql->field_count && !mysql->fields)
   {
-      /*
-        Column info was not sent by server, copy
-        from stmt->fields
-      */
-      if (!stmt->fields)
-      {
-        stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, 0);
-        return 1;
-      }
-      /*
-         Too bad, C/C resets stmt->field_count to 0
-         before reading SP output variables result sets.
-      */
-      if(!stmt->field_count)
-        stmt->field_count = mysql->field_count;
-      else if (mysql->field_count != stmt->field_count) {
-        stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, 0);
-        return 1;
-      }
-      mysql->fields= ma_duplicate_resultset_metadata(
-          stmt->fields, stmt->field_count, &mysql->field_alloc);
-      if (!mysql->fields)
-      {
-        stmt_set_error(stmt, CR_OUT_OF_MEMORY, SQLSTATE_UNKNOWN, 0);
-        return (1);
-      }
+    unsigned i;
+    /*
+      Column info was not sent by server, copy
+      from stmt->fields
+    */
+    if (!stmt->fields)
+    {
+      stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, 0);
+      return 1;
+    }
+    /*
+       Too bad, C/C resets stmt->field_count to 0
+       before reading SP output variables result sets.
+    */
+    if(!stmt->field_count)
+      stmt->field_count = mysql->field_count;
+    else if (mysql->field_count != stmt->field_count) {
+      stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, 0);
+      return 1;
+    }
+
+    for (i=0; i < stmt->field_count; i++)
+    {
+      stmt->fields[i].max_length= 0;
+    }
+
+    mysql->fields= ma_duplicate_resultset_metadata(
+        stmt->fields, stmt->field_count, &mysql->field_alloc);
+    if (!mysql->fields)
+    {
+      stmt_set_error(stmt, CR_OUT_OF_MEMORY, SQLSTATE_UNKNOWN, 0);
+      return (1);
+    }
   }
 
   /* update affected rows, also if an error occurred */

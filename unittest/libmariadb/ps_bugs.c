@@ -6792,9 +6792,81 @@ static int test_conc912(MYSQL *mysql)
   return OK;
 }
 
+/* CONC-903: max_length must be recalculated on every execute, also when
+   the server skips the result set metadata (metadata cache) */
+static unsigned long conc903_max_length(MYSQL_STMT *stmt, int id)
+{
+  MYSQL_BIND pb;
+  MYSQL_RES *md;
+  unsigned long ml;
+
+  memset(&pb, 0, sizeof(pb));
+  pb.buffer_type= MYSQL_TYPE_LONG;
+  pb.buffer= &id;
+  if (mysql_stmt_bind_param(stmt, &pb) ||
+      mysql_stmt_execute(stmt) ||
+      mysql_stmt_store_result(stmt))
+    return (unsigned long) -1;
+
+  md= mysql_stmt_result_metadata(stmt);
+  if (!md)
+    return (unsigned long) -1;
+  ml= mysql_fetch_field_direct(md, 0)->max_length;
+  mysql_free_result(md);
+  mysql_stmt_free_result(stmt);
+  return ml;
+}
+
+static int test_conc903(MYSQL *mysql)
+{
+  MYSQL_STMT *stmt, *stmt2;
+  my_bool on= 1;
+  const char *sql= "SELECT c FROM t_conc903 WHERE id = ?";
+  unsigned long first, second, fresh;
+  int rc;
+
+  rc= mysql_query(mysql, "CREATE OR REPLACE TABLE t_conc903 "
+                         "(id INT PRIMARY KEY, c VARCHAR(100))");
+  check_mysql_rc(rc, mysql);
+  rc= mysql_query(mysql, "INSERT INTO t_conc903 VALUES "
+                         "(1, REPEAT('a', 50)), (2, 'b')");
+  check_mysql_rc(rc, mysql);
+
+  stmt= mysql_stmt_init(mysql);
+  mysql_stmt_attr_set(stmt, STMT_ATTR_UPDATE_MAX_LENGTH, &on);
+  rc= mysql_stmt_prepare(stmt, SL(sql));
+  check_stmt_rc(rc, stmt);
+
+  first= conc903_max_length(stmt, 1);   /* 50 characters */
+  second= conc903_max_length(stmt, 2);  /* 1 character */
+
+  /* reference: a new statement never has cached metadata */
+  stmt2= mysql_stmt_init(mysql);
+  mysql_stmt_attr_set(stmt2, STMT_ATTR_UPDATE_MAX_LENGTH, &on);
+  rc= mysql_stmt_prepare(stmt2, SL(sql));
+  check_stmt_rc(rc, stmt2);
+  fresh= conc903_max_length(stmt2, 2);
+
+  diag("max_length: first=%lu second=%lu fresh=%lu", first, second, fresh);
+
+  mysql_stmt_close(stmt);
+  mysql_stmt_close(stmt2);
+  rc= mysql_query(mysql, "DROP TABLE t_conc903");
+  check_mysql_rc(rc, mysql);
+
+  FAIL_IF(first == (unsigned long) -1 || second == (unsigned long) -1 ||
+          fresh == (unsigned long) -1, "execute or store_result failed");
+  FAIL_IF(first < 50, "max_length of the first result is too small");
+  FAIL_IF(fresh != 1, "max_length of a new statement should be 1");
+  FAIL_IF(second != fresh,
+          "max_length after second execute keeps the value of the first");
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
-  {"test_conc912", test_conc912, TEST_CONNECTION_NEW, CLIENT_LOCAL_FILES, NULL, NULL},
-  {"test_conc902", test_conc902, TEST_CONNECTION_NEW, CLIENT_LOCAL_FILES, NULL, NULL},
+  {"test_conc903", test_conc903, TEST_CONNECTION_NEW, 0, NULL, NULL},
+  {"test_conc912", test_conc912, TEST_CONNECTION_NEW, 0, NULL, NULL},
+  {"test_conc902", test_conc902, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc872", test_conc872, TEST_CONNECTION_NEW, CLIENT_LOCAL_FILES, NULL, NULL},
   {"test_conc892_0", test_conc892_0, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc892_1", test_conc892_1, TEST_CONNECTION_NEW, 0, NULL, NULL},
