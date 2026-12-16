@@ -1,5 +1,6 @@
 /************************************************************************************
   Copyright (C) 2012 Monty Program AB
+  Copyright (C) 2014, 2026 MariaDB plc
 
   This library is free software; you can redistribute it and/or
   modify it under the terms of the GNU Library General Public
@@ -66,11 +67,25 @@
 #define HAVE_BIO_METH_NEW 1
 #endif
 
+#if OPENSSL_VERSION_NUMBER < 0x10101000L || defined(LIBRESSL_VERSION_NUMBER)
+/* introduced in OpenSSL 1.1.1. Assuming a session is resumable only costs a
+   handshake we would have done anyway */
+#define SSL_SESSION_is_resumable(S) 1
+#endif
+
+#if OPENSSL_VERSION_NUMBER < 0x30400000L
+#define SSL_SESSION_get_time_ex(S) SSL_SESSION_get_time(S)
+#endif
+
 #if OPENSSL_VERSION_NUMBER < 0x10000000L
 #define SSL_OP_NO_TLSv1_1 0L
 #define SSL_OP_NO_TLSv1_2 0L
 #define CRYPTO_THREADID_set_callback CRYPTO_set_id_callback
 #define CRYPTO_THREADID_get_callback CRYPTO_get_id_callback
+#endif
+
+#ifndef SSL_OP_IGNORE_UNEXPECTED_EOF
+#define SSL_OP_IGNORE_UNEXPECTED_EOF 0
 #endif
 
 #ifndef HAVE_OPENSSL_DEFAULT
@@ -243,7 +258,7 @@ static long ma_tls_version_options(const char *version)
 #endif
 
   if (protocol_options != disable_all_protocols)
-    return protocol_options;
+    return protocol_options | SSL_OP_IGNORE_UNEXPECTED_EOF;
   return 0;
 }
 
@@ -400,7 +415,6 @@ void ma_tls_end()
 {
   if (ma_tls_initialized)
   {
-    pthread_mutex_lock(&LOCK_openssl_config);
 #ifndef HAVE_OPENSSL_1_1_API
     if (LOCK_crypto)
     {
@@ -427,7 +441,6 @@ void ma_tls_end()
     }
     ma_bio_method_deinit();
     ma_tls_initialized= FALSE;
-    pthread_mutex_unlock(&LOCK_openssl_config);
     pthread_mutex_destroy(&LOCK_openssl_config);
   }
   return;
@@ -540,11 +553,53 @@ error:
   return 1;
 }
 
-void *ma_tls_init(MYSQL *mysql)
+/*
+  Keeps a session of this connection, to be cached once the connection is
+  known to be authenticated - see ma_pvio_cache_tls_session().
+
+  Takes over a reference to the session, the object is shared with the
+  connection it came from.
+*/
+static void ma_tls_session_keep(MARIADB_TLS *ctls, SSL_SESSION *session)
+{
+  if (!session)
+    return;
+
+  if (!SSL_SESSION_is_resumable(session) ||
+      ma_tls_session_received(ctls, session,
+                              SSL_SESSION_get_time_ex(session) +
+                              SSL_SESSION_get_timeout(session)))
+    SSL_SESSION_free(session);
+}
+
+/*
+  A session becomes available before server's OK packet, which can verify the
+  certificate - so we don't want to cache before it.
+  Keep the session, but don't cache yet.
+*/
+static int ma_tls_new_session_cb(SSL *ssl, SSL_SESSION *session)
+{
+  MYSQL *mysql= (MYSQL *)SSL_get_app_data(ssl);
+
+  if (!mysql || !mysql->net.pvio || !mysql->net.pvio->ctls)
+    return 0;                       /* OpenSSL drops its reference */
+
+  ma_tls_session_keep(mysql->net.pvio->ctls, session);
+
+  return 1;                         /* the reference is ours now */
+}
+
+void ma_tls_session_free(SSL_SESSION *session)
+{
+  SSL_SESSION_free(session);
+}
+
+void *ma_tls_init(MYSQL *mysql, MARIADB_TLS *ctls)
 {
   SSL *ssl= NULL;
   SSL_CTX *ctx= NULL;
-  long default_options= SSL_OP_ALL |
+  long default_options= SSL_OP_IGNORE_UNEXPECTED_EOF |
+                        SSL_OP_ALL |
                         SSL_OP_NO_SSLv2 |
                         SSL_OP_NO_SSLv3 |
                         SSL_OP_NO_TLSv1;
@@ -565,6 +620,10 @@ void *ma_tls_init(MYSQL *mysql)
   {
     goto error;
   }
+
+  SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT |
+                                      SSL_SESS_CACHE_NO_INTERNAL_STORE);
+  SSL_CTX_sess_set_new_cb(ctx, ma_tls_new_session_cb);
 
   if (!(ssl= SSL_new(ctx)))
     goto error;
@@ -665,6 +724,7 @@ my_bool ma_tls_connect(MARIADB_TLS *ctls)
   my_bool try_connect= 1;
   MYSQL *mysql;
   MARIADB_PVIO *pvio;
+  SSL_SESSION *session;
   int rc;
   BIO *bio;
 
@@ -672,6 +732,11 @@ my_bool ma_tls_connect(MARIADB_TLS *ctls)
   pvio= mysql->net.pvio;
 
   SSL_clear(ssl);
+
+  if ((session= ma_tls_session_cache_get(ctls)))
+    SSL_set_session(ssl, session);
+  else
+    ctls->early_data= NULL;   /* nothing to resume, so no early data either */
 
   /* Route all TLS I/O through the pvio read/write methods (and thus through
      the always non-blocking socket with poll()/select() based timeouts)
@@ -686,6 +751,19 @@ my_bool ma_tls_connect(MARIADB_TLS *ctls)
 
   /* CONC-732: Always set verification callback to avoid OpenSSL output */
   SSL_set_verify(ssl, SSL_VERIFY_PEER, ma_verification_callback);
+
+#ifdef TLS1_3_VERSION
+  if (ctls->early_data)
+  {
+    size_t written;
+    if (SSL_SESSION_get_max_early_data(session) < ctls->early_data_len ||
+        !SSL_write_early_data(ssl, ctls->early_data, ctls->early_data_len,
+                              &written))
+      ctls->early_data= NULL;
+  }
+#else
+  ctls->early_data= NULL;
+#endif
 
   /* The BIO blocks (poll() in sync, fiber yield in async), so SSL_connect()
      normally completes in one shot. The loop is kept defensive: should the
@@ -711,13 +789,36 @@ my_bool ma_tls_connect(MARIADB_TLS *ctls)
 
   if (rc != 1)
   {
+    SSL_SESSION_free(session);
     ma_tls_set_error(mysql);
     return 1;
+  }
+
+  /* TLS 1.3 sends a new session after handshake to replace the used
+     one (which should not be re-used), and it arrives through the new
+     session callback also for a handshake that resumed. TLS < 1.3 don't do
+     that, the session stays usable and has to be kept here. */
+  if (session)
+  {
+    if (SSL_version(ssl) <= TLS1_2_VERSION && SSL_session_reused(ssl))
+      ma_tls_session_keep(ctls, SSL_get1_session(ssl));
+    SSL_SESSION_free(session);
   }
 
   pvio->ctls->ssl= ctls->ssl= (void *)ssl;
 
   return 0;
+}
+
+
+my_bool ma_tls_early_data_accepted(MARIADB_TLS *ctls)
+{
+#ifdef TLS1_3_VERSION
+  return ctls->early_data &&
+         SSL_get_early_data_status((SSL *)ctls->ssl) == SSL_EARLY_DATA_ACCEPTED;
+#else
+  return 0;
+#endif
 }
 
 ssize_t ma_tls_read(MARIADB_TLS *ctls, const uchar* buffer, size_t length)

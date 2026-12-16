@@ -1,7 +1,28 @@
+/************************************************************************************
+  Copyright (C) 2014, 2026 MariaDB plc
+
+  This library is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Library General Public
+  License as published by the Free Software Foundation; either
+  version 2 of the License, or (at your option) any later version.
+
+  This library is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  Library General Public License for more details.
+
+  You should have received a copy of the GNU Library General Public
+  License along with this library; if not see <http://www.gnu.org/licenses>
+  or write to the Free Software Foundation, Inc.,
+  51 Franklin St., Fifth Floor, Boston, MA 02110, USA
+
+ *************************************************************************************/
+
 #ifndef _ma_tls_h_
 #define _ma_tls_h_
 
 #include <ma_hash.h>
+#include <time.h>
 
 enum enum_pvio_tls_type {
   SSL_TYPE_DEFAULT=0,
@@ -30,11 +51,20 @@ enum enum_pvio_tls_type {
 extern char tls_library_version[TLS_VERSION_LENGTH];
 extern my_bool ma_is_ip_address(const char *s);
 
+/* The backend session object. On OpenSSL builds this is SSL_SESSION; other
+   backends define the tag as they need it */
+typedef struct ssl_session_st SSL_SESSION;
+
+/* Sessions received on a connection, until they are added to the cache. */
+typedef struct st_ma_tls_received_sessions MA_TLS_RECEIVED_SESSIONS;
+
 typedef struct st_ma_pvio_tls {
-  void *data;
+  MA_TLS_RECEIVED_SESSIONS *received_sessions;
   MARIADB_PVIO *pvio;
   void *ssl;
   MARIADB_X509_INFO cert_info;
+  const uchar *early_data; /* TLS 1.3 early data */
+  size_t early_data_len;
 } MARIADB_TLS;
 
 /* Function prototypes */
@@ -64,10 +94,18 @@ void ma_tls_end(void);
 
    Parameters:
      MYSQL        a mysql structure
+     MARIADB_TLS  MariaDB SSL container, with received_sessions already
+                  set up
    Returns:
      void *       a pointer to internal SSL structure
 */
-void * ma_tls_init(MYSQL *mysql);
+void * ma_tls_init(MYSQL *mysql, MARIADB_TLS *ctls);
+
+/* ma_tls_session_free
+   releases one backend session object received on a connection or taken
+   from the session cache
+*/
+void ma_tls_session_free(SSL_SESSION *session);
 
 /* ma_tls_connect
    performs SSL handshake
@@ -170,9 +208,28 @@ my_bool ma_pvio_tls_close(MARIADB_TLS *ctls);
 int ma_pvio_tls_verify_server_cert(MARIADB_TLS *ctls, unsigned int flags);
 const char *ma_pvio_tls_cipher(MARIADB_TLS *ctls);
 my_bool ma_pvio_tls_check_fp(MARIADB_TLS *ctls, const char *fp, const char *fp_list);
-my_bool ma_pvio_start_ssl(MARIADB_PVIO *pvio);
+my_bool ma_pvio_start_ssl(MARIADB_PVIO *pvio, const uchar *early_data,
+                          size_t early_data_len);
 void ma_pvio_tls_set_connection(MYSQL *mysql);
 void ma_pvio_tls_end();
 unsigned int ma_pvio_tls_get_peer_cert_info(MARIADB_TLS *ctls, unsigned int size);
+
+/* The session to offer on this connection, or NULL when nothing suitable is
+   cached - see ma_session_cache.h. Called by the backend from
+   ma_tls_connect(). The reference is handed over to the caller. */
+SSL_SESSION *ma_tls_session_cache_get(MARIADB_TLS *ctls);
+
+/* Saves a session received in the handshake in the ctls. Session
+   is valid until not_after. Returns 0 if the session was accepted. */
+int ma_tls_session_received(MARIADB_TLS *ctls, SSL_SESSION *session,
+                            time_t not_after);
+
+/* Cache sessions received in the handshake. Called after the connection
+   authenticated, sessions for failed connections are never cached. */
+void ma_pvio_cache_tls_session(MYSQL *mysql);
+
+/* Whether the early data was sent and accepted. When it was not -
+   the caller must send the packet again the ordinary way. */
+my_bool ma_tls_early_data_accepted(MARIADB_TLS *ctls);
 
 #endif /* _ma_tls_h_ */
