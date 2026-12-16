@@ -6693,7 +6693,107 @@ static int test_conc902(MYSQL *mysql)
   return OK;
 }
 
+/*
+  CONC-912: Stale bind error flag for NULL values: the error flag of a column
+  holding NULL must be reset, it must not keep the truncation state
+  of a previous row.
+*/
+static int test_conc912(MYSQL *mysql)
+{
+  MYSQL_STMT *stmt= mysql_stmt_init(mysql);
+  MYSQL_BIND bind[2];
+  char buf[2][4];
+  unsigned long len[2];
+  my_bool err[2], isn[2];
+  int rc, i;
+
+  /* Case 1: single column, truncated value followed by NULL */
+  const char *q1= "SELECT 'abcdefghij' UNION ALL SELECT NULL "
+                  "UNION ALL SELECT 'ab'";
+  /* Case 2: two columns, NULL in a row where another column is truncated */
+  const char *q2= "SELECT 'abcdefghij', 'abcdefghij' UNION ALL "
+                  "SELECT 'abcdefghij', NULL";
+
+  rc= mysql_stmt_prepare(stmt, SL(q1));
+  check_stmt_rc(rc, stmt);
+  rc= mysql_stmt_execute(stmt);
+  check_stmt_rc(rc, stmt);
+
+  memset(bind, 0, sizeof(bind));
+  bind[0].buffer_type= MYSQL_TYPE_STRING;
+  bind[0].buffer= buf[0];
+  bind[0].buffer_length= sizeof(buf[0]);
+  bind[0].length= &len[0];
+  bind[0].error= &err[0];
+  bind[0].is_null= &isn[0];
+
+  rc= mysql_stmt_bind_result(stmt, bind);
+  check_stmt_rc(rc, stmt);
+
+  /* row 1: truncated */
+  rc= mysql_stmt_fetch(stmt);
+  FAIL_IF(rc != MYSQL_DATA_TRUNCATED, "Expected MYSQL_DATA_TRUNCATED for row 1");
+  FAIL_IF(isn[0], "row 1: is_null should be 0");
+  FAIL_IF(!err[0], "row 1: error should be 1");
+
+  /* row 2: NULL, error flag must not keep the state of row 1 */
+  rc= mysql_stmt_fetch(stmt);
+  check_stmt_rc(rc, stmt);
+  FAIL_IF(!isn[0], "row 2: is_null should be 1");
+  FAIL_IF(err[0], "row 2: error flag of NULL value must be 0");
+
+  /* row 3: regular value, fits */
+  rc= mysql_stmt_fetch(stmt);
+  check_stmt_rc(rc, stmt);
+  FAIL_IF(isn[0], "row 3: is_null should be 0");
+  FAIL_IF(err[0], "row 3: error should be 0");
+
+  rc= mysql_stmt_fetch(stmt);
+  FAIL_IF(rc != MYSQL_NO_DATA, "Expected MYSQL_NO_DATA");
+
+  /* Case 2 */
+  rc= mysql_stmt_close(stmt);
+  FAIL_IF(rc, "mysql_stmt_close failed");
+  stmt= mysql_stmt_init(mysql);
+
+  rc= mysql_stmt_prepare(stmt, SL(q2));
+  check_stmt_rc(rc, stmt);
+  rc= mysql_stmt_execute(stmt);
+  check_stmt_rc(rc, stmt);
+
+  memset(bind, 0, sizeof(bind));
+  for (i= 0; i < 2; i++)
+  {
+    bind[i].buffer_type= MYSQL_TYPE_STRING;
+    bind[i].buffer= buf[i];
+    bind[i].buffer_length= sizeof(buf[i]);
+    bind[i].length= &len[i];
+    bind[i].error= &err[i];
+    bind[i].is_null= &isn[i];
+  }
+  rc= mysql_stmt_bind_result(stmt, bind);
+  check_stmt_rc(rc, stmt);
+
+  /* row 1: both columns truncated */
+  rc= mysql_stmt_fetch(stmt);
+  FAIL_IF(rc != MYSQL_DATA_TRUNCATED, "Expected MYSQL_DATA_TRUNCATED for row 1");
+  FAIL_IF(!err[0] || !err[1], "row 1: both error flags should be 1");
+
+  /* row 2: column 0 truncated, column 1 NULL */
+  rc= mysql_stmt_fetch(stmt);
+  FAIL_IF(rc != MYSQL_DATA_TRUNCATED, "Expected MYSQL_DATA_TRUNCATED for row 2");
+  FAIL_IF(isn[0], "row 2, col 0: is_null should be 0");
+  FAIL_IF(!err[0], "row 2, col 0: error should be 1");
+  FAIL_IF(!isn[1], "row 2, col 1: is_null should be 1");
+  FAIL_IF(err[1], "row 2, col 1: error of NULL column must be 0");
+
+  rc= mysql_stmt_close(stmt);
+  FAIL_IF(rc, "mysql_stmt_close failed");
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
+  {"test_conc912", test_conc912, TEST_CONNECTION_NEW, CLIENT_LOCAL_FILES, NULL, NULL},
   {"test_conc902", test_conc902, TEST_CONNECTION_NEW, CLIENT_LOCAL_FILES, NULL, NULL},
   {"test_conc872", test_conc872, TEST_CONNECTION_NEW, CLIENT_LOCAL_FILES, NULL, NULL},
   {"test_conc892_0", test_conc892_0, TEST_CONNECTION_NEW, 0, NULL, NULL},

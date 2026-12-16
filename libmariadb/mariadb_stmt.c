@@ -533,6 +533,8 @@ int mthd_stmt_fetch_to_bind(MYSQL_STMT *stmt, unsigned char *row, ulong length)
             stmt->bind[i].length= &stmt->bind[i].length_value;
           break;
       }
+      if (stmt->bind[i].error)
+        *stmt->bind[i].error= 0;
     } else
     {
       ulong data_len;
