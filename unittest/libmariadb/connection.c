@@ -2778,7 +2778,86 @@ error:
   return ret;
 }
 
+static int check_conf_max_allowed_packet(const char *cnf_value,
+                                         unsigned long expected_limit)
+{
+  const char *cnf_file= "./test_max_allowed_packet.cnf";
+  MYSQL *mysql= NULL;
+  MYSQL_RES *res= NULL;
+  MYSQL_ROW row= NULL;
+  FILE *fp;
+  unsigned long configured= 0;
+  int rc= FAIL;
+
+  if (!(fp= fopen(cnf_file, "w")))
+  {
+    diag("fopen(%s) failed", cnf_file);
+    return FAIL;
+  }
+  fprintf(fp, "[client]\nmax_allowed_packet = %s\n", cnf_value);
+  fclose(fp);
+
+  if (!(mysql= mysql_init(NULL)) ||
+      mysql_options(mysql, MYSQL_READ_DEFAULT_FILE, cnf_file) ||
+      mysql_options(mysql, MYSQL_READ_DEFAULT_GROUP, "client") ||
+      !my_test_connect(mysql, hostname, username, password, schema,
+                       port, socketname, 0, 1))
+  {
+    diag("max_allowed_packet=%s: setup/connect failed: %u %s",
+         cnf_value, mysql ? mysql_errno(mysql) : 0,
+         mysql ? mysql_error(mysql) : "mysql_init failed");
+    goto cleanup;
+  }
+
+  if (mysql_get_option(mysql, MYSQL_OPT_MAX_ALLOWED_PACKET, &configured) ||
+      configured != expected_limit)
+  {
+    diag("max_allowed_packet=%s: got limit %lu, expected %lu",
+         cnf_value, configured, expected_limit);
+    goto cleanup;
+  }
+
+  if (mysql_real_query(mysql, "SELECT 1", 8) ||
+      !(res= mysql_store_result(mysql)))
+  {
+    diag("max_allowed_packet=%s: SELECT 1 failed: %u %s",
+         cnf_value, mysql_errno(mysql), mysql_error(mysql));
+    goto cleanup;
+  }
+
+  if (mysql_num_rows(res) != 1 || !(row= mysql_fetch_row(res)) ||
+      !row[0] || strcmp(row[0], "1") != 0)
+  {
+    diag("max_allowed_packet=%s: unexpected SELECT 1 result: rows=%llu val=%s",
+         cnf_value, (unsigned long long)mysql_num_rows(res),
+         (row && row[0]) ? row[0] : "(null)");
+    goto cleanup;
+  }
+
+  rc= OK;
+
+cleanup:
+  if (res)
+    mysql_free_result(res);
+  if (mysql)
+    mysql_close(mysql);
+  remove(cnf_file);
+  return rc;
+}
+
+static int test_conf_max_allowed_packet_suffix(MYSQL *my __attribute__((unused)))
+{
+  return check_conf_max_allowed_packet("16M", 16777216UL);
+}
+
+static int test_conf_max_allowed_packet_numeric(MYSQL *my __attribute__((unused)))
+{
+  return check_conf_max_allowed_packet("16777216", 16777216UL);
+}
+
 struct my_tests_st my_tests[] = {
+  {"test_conf_max_allowed_packet_suffix", test_conf_max_allowed_packet_suffix, TEST_CONNECTION_NONE, 0, NULL, NULL},
+  {"test_conf_max_allowed_packet_numeric", test_conf_max_allowed_packet_numeric, TEST_CONNECTION_NONE, 0, NULL, NULL},
 #ifdef WIN32
   {"test_conc760", test_conc760, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
 #endif

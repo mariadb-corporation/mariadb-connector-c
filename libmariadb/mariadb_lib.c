@@ -891,6 +891,44 @@ static my_bool options_add_initcommand(struct st_mysql_options *options,
   return 0;
 }
 
+static my_bool ma_parse_size_option(const char *str, size_t *out)
+{
+  const char *p= str;
+  char *end= NULL;
+  unsigned long long val;
+  unsigned long long mult= 1;
+
+  if (!p)
+    return 1;
+  while (isspace((unsigned char)*p))
+    p++;
+  if (*p == '-' || *p == '\0')
+    return 1;
+  errno= 0;
+  val= strtoull(p, &end, 10);
+  if (errno == ERANGE || end == p)
+    return 1;
+  if (*end != '\0')
+  {
+    switch (*end) {
+    case 'k': case 'K': mult= 1ULL << 10; break;
+    case 'm': case 'M': mult= 1ULL << 20; break;
+    case 'g': case 'G': mult= 1ULL << 30; break;
+    case 't': case 'T': mult= 1ULL << 40; break;
+    case 'p': case 'P': mult= 1ULL << 50; break;
+    case 'e': case 'E': mult= 1ULL << 60; break;
+    default: return 1;
+    }
+    if (end[1] != '\0')
+      return 1;
+  }
+  if (val > ((unsigned long long)ULONG_MAX < (unsigned long long)SIZE_MAX ?
+             (unsigned long long)ULONG_MAX : (unsigned long long)SIZE_MAX) / mult)
+    return 1;
+  *out= (size_t)(val * mult);
+  return 0;
+}
+
 my_bool _mariadb_set_conf_option(MYSQL *mysql, const char *config_option, const char *config_value)
 {
     if (config_option)
@@ -937,8 +975,11 @@ my_bool _mariadb_set_conf_option(MYSQL *mysql, const char *config_option, const 
                     break;
                 case MARIADB_OPTION_SIZET:
                     val_sizet = 0;
-                    if (config_value)
-                        val_sizet = strtol(config_value, NULL, 10);
+                    if (config_value && ma_parse_size_option(config_value, &val_sizet))
+                    {
+                        free(mutable_option);
+                        return 1;
+                    }
                     option_val = &val_sizet;
                     break;
                 case MARIADB_OPTION_STR:
