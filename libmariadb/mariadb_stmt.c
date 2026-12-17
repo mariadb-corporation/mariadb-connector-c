@@ -798,10 +798,19 @@ int store_param(MYSQL_STMT *stmt, int column, unsigned char **p, unsigned long r
                                                       stmt->params[column].buffer, row_nr);
     char t_buffer[MAX_TIME_STR_LEN];
     uint len= 0;
+    ulong day= t->day;
+    uint hour= t->hour;
+
+    /* CONC-908: Wire format has 4 byte day, but 1 byte hour - so move whole days
+       out of hour */
+    if (hour > 23) {
+      day += hour / 24;
+      hour %= 24;
+    }
 
     t_buffer[1]= t->neg ? 1 : 0;
-    int4store(t_buffer + 2, t->day);
-    t_buffer[6]= (uchar) t->hour;
+    int4store(t_buffer + 2, day);
+    t_buffer[6]= (uchar) hour;
     t_buffer[7]= (uchar) t->minute;
     t_buffer[8]= (uchar) t->second;
     if (t->second_part)

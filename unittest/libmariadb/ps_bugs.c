@@ -6866,7 +6866,130 @@ static int test_conc903(MYSQL *mysql)
   return OK;
 }
 
+/* CONC-908: the hour of a MYSQL_TYPE_TIME parameter was sent in one byte,
+   so hours >= 256 were truncated. The hours must be normalized into days
+   (the wire format has a 4-byte day field and a 1-byte hour). */
+static int conc908_store(MYSQL *mysql, MYSQL_TIME *tm, char *res, size_t reslen)
+{
+  MYSQL_STMT *stmt= mysql_stmt_init(mysql);
+  MYSQL_BIND pb;
+  MYSQL_RES *r;
+  MYSQL_ROW row;
+  const char *ins= "INSERT INTO t_conc908 VALUES (?)";
+  int rc;
+
+  memset(&pb, 0, sizeof(pb));
+  pb.buffer_type= MYSQL_TYPE_TIME;
+  pb.buffer= tm;
+  pb.buffer_length= sizeof(MYSQL_TIME);
+
+  rc= mysql_stmt_prepare(stmt, SL(ins));
+  check_stmt_rc(rc, stmt);
+  rc= mysql_stmt_bind_param(stmt, &pb);
+  check_stmt_rc(rc, stmt);
+  rc= mysql_stmt_execute(stmt);
+  check_stmt_rc(rc, stmt);
+  mysql_stmt_close(stmt);
+
+  rc= mysql_query(mysql, "SELECT b FROM t_conc908");
+  check_mysql_rc(rc, mysql);
+  r= mysql_store_result(mysql);
+  FAIL_IF(!r, "no result");
+  row= mysql_fetch_row(r);
+  FAIL_IF(!row || !row[0], "no row");
+  strncpy(res, row[0], reslen - 1);
+  res[reslen - 1]= 0;
+  mysql_free_result(r);
+
+  rc= mysql_query(mysql, "DELETE FROM t_conc908");
+  check_mysql_rc(rc, mysql);
+  return OK;
+}
+
+static int test_conc908(MYSQL *mysql)
+{
+  static const struct {
+    my_bool neg;
+    unsigned long day;
+    unsigned int hour, minute, second;
+    const char *expected;
+  } t[]= {
+    {0, 0, 300, 0, 0,   "300:00:00"},   /* the reported case: was 44:00:00 */
+    {0, 0, 256, 0, 0,   "256:00:00"},   /* was 00:00:00 */
+    {0, 0, 600, 0, 0,   "600:00:00"},   /* was 88:00:00 */
+    {0, 0, 838, 59, 59, "838:59:59"},   /* TIME maximum, was 70:59:59 */
+    {0, 0, 300, 15, 20, "300:15:20"},
+    {1, 0, 300, 0, 0,   "-300:00:00"},
+    {0, 1, 30, 0, 0,    "54:00:00"},    /* day and hour > 23 combined */
+    {0, 0, 23, 59, 59,  "23:59:59"},    /* unchanged: no normalization needed */
+    {0, 2, 5, 6, 7,     "53:06:07"},    /* unchanged */
+  };
+  unsigned i;
+  int rc;
+  int failed= 0;
+
+  rc= mysql_query(mysql, "CREATE OR REPLACE TABLE t_conc908 (b TIME)");
+  check_mysql_rc(rc, mysql);
+
+  for (i= 0; i < sizeof(t) / sizeof(t[0]); i++)
+  {
+    MYSQL_TIME tm;
+    char res[64];
+
+    memset(&tm, 0, sizeof(tm));
+    tm.neg= t[i].neg;
+    tm.day= t[i].day;
+    tm.hour= t[i].hour;
+    tm.minute= t[i].minute;
+    tm.second= t[i].second;
+    tm.time_type= MYSQL_TIMESTAMP_TIME;
+
+    if (conc908_store(mysql, &tm, res, sizeof(res)))
+      return FAIL;
+    diag("day %lu hour %u -> %s (expected %s)", t[i].day, t[i].hour,
+         res, t[i].expected);
+    if (strcmp(res, t[i].expected))
+      failed= 1;
+  }
+
+  /* round trip: fetch 300:00:00 and send it back, as in the report */
+  {
+    MYSQL_STMT *stmt= mysql_stmt_init(mysql);
+    MYSQL_BIND rb;
+    MYSQL_TIME tm;
+    char res[64];
+    const char *sel= "SELECT CAST('300:00:00' AS TIME)";
+
+    memset(&rb, 0, sizeof(rb));
+    memset(&tm, 0, sizeof(tm));
+    rb.buffer_type= MYSQL_TYPE_TIME;
+    rb.buffer= &tm;
+    rb.buffer_length= sizeof(tm);
+    rc= mysql_stmt_prepare(stmt, SL(sel));
+    check_stmt_rc(rc, stmt);
+    rc= mysql_stmt_execute(stmt);
+    check_stmt_rc(rc, stmt);
+    rc= mysql_stmt_bind_result(stmt, &rb);
+    check_stmt_rc(rc, stmt);
+    rc= mysql_stmt_fetch(stmt);
+    check_stmt_rc(rc, stmt);
+    mysql_stmt_close(stmt);
+
+    if (conc908_store(mysql, &tm, res, sizeof(res)))
+      return FAIL;
+    diag("round trip -> %s", res);
+    if (strcmp(res, "300:00:00"))
+      failed= 1;
+  }
+
+  rc= mysql_query(mysql, "DROP TABLE t_conc908");
+  check_mysql_rc(rc, mysql);
+  FAIL_IF(failed, "TIME parameter with hours >= 256 was not stored correctly");
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
+  {"test_conc908", test_conc908, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc903", test_conc903, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc912", test_conc912, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc902", test_conc902, TEST_CONNECTION_NEW, 0, NULL, NULL},
