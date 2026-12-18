@@ -266,6 +266,7 @@ extern const char *SQLSTATE_UNKNOWN;
     MARIADB_OPT_BULK_UNIT_RESULTS,
     MARIADB_OPT_TLS_VERIFICATION_CALLBACK,
     MARIADB_OPT_MAX_COLUMNS,
+    MARIADB_OPT_NET_ADDR_TYPE,
   };
 
   enum mariadb_value {
@@ -514,6 +515,13 @@ enum mariadb_tls_verification {
   MARIADB_VERIFY_LOCALHOST,
   MARIADB_VERIFY_FINGERPRINT,
   MARIADB_VERIFY_PEER_CERT
+};
+
+/* Address types a host name may resolve to, for MARIADB_OPT_NET_ADDR_TYPE */
+enum mariadb_net_addr_type {
+  MARIADB_NET_ADDR_ANY = 0,
+  MARIADB_NET_ADDR_IPV4,
+  MARIADB_NET_ADDR_IPV6
 };
 
 typedef struct

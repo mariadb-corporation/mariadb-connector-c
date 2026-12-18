@@ -794,6 +794,7 @@ struct st_default_options mariadb_defaults[] =
   {{MARIADB_OPT_RESTRICTED_AUTH}, MARIADB_OPTION_STR, "restricted-auth"},
   {{MARIADB_OPT_MAX_COLUMNS}, MARIADB_OPTION_INT, "restricted-auth"},
   {{MYSQL_OPT_ZSTD_COMPRESSION_LEVEL}, MARIADB_OPTION_INT, "zstd-compression-level"},
+  {{MARIADB_OPT_NET_ADDR_TYPE}, MARIADB_OPTION_INT, "net-address-type"},
   {{0}, 0, NULL}
 };
 
@@ -4226,6 +4227,24 @@ mysql_optionsv(MYSQL *mysql,enum mysql_option option, ...)
   case MARIADB_OPT_MAX_COLUMNS:
     mysql->options.extension->max_columns= *(unsigned int *)arg1;
     break;
+  case MARIADB_OPT_NET_ADDR_TYPE:
+    {
+      int type;
+      if (!arg1)
+      {
+        SET_CLIENT_ERROR(mysql, CR_INVALID_PARAMETER_NO, SQLSTATE_UNKNOWN, 0);
+        goto end;
+      }
+      type= *(int *)arg1;
+      if (type != MARIADB_NET_ADDR_ANY && type != MARIADB_NET_ADDR_IPV4 &&
+          type != MARIADB_NET_ADDR_IPV6)
+      {
+        SET_CLIENT_ERROR(mysql, CR_INVALID_PARAMETER_NO, SQLSTATE_UNKNOWN, 0);
+        goto end;
+      }
+      mysql->options.extension->net_addr_type= type;
+    }
+    break;
   case MARIADB_OPT_TLS_VERIFICATION_CALLBACK:
     if (!arg1)
     {
@@ -4471,6 +4490,10 @@ mysql_get_optionv(MYSQL *mysql, enum mysql_option option, void *arg, ...)
     break;
   case MARIADB_OPT_MAX_COLUMNS:
     *((unsigned int *)arg)= mysql->options.extension->max_columns;
+    break;
+  case MARIADB_OPT_NET_ADDR_TYPE:
+    *((int *)arg)= mysql->options.extension ?
+                   mysql->options.extension->net_addr_type : MARIADB_NET_ADDR_ANY;
     break;
   default:
     va_end(ap);
