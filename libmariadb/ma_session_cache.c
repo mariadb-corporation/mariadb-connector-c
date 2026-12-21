@@ -238,6 +238,19 @@ void ma_tls_session_clear(const uchar *key)
   ma_tls_session_free_list(freeme);
 }
 
+void ma_session_cache_delete(const uchar *key)
+{
+  MA_CACHE_ENTRY *entry;
+
+  if (!ma_hashtbl_inited(&session_cache))
+    return;
+
+  pthread_mutex_lock(&LOCK_session_cache);
+  if ((entry= ma_hashtbl_search(&session_cache, key, MA_SHA256_HASH_SIZE)))
+    ma_hashtbl_delete(&session_cache, (uchar *)entry);
+  pthread_mutex_unlock(&LOCK_session_cache);
+}
+
 /*
   A copy of what this plugin cached for this connection identity, NULL when
   there is nothing. The caller owns it and can free it or pass to

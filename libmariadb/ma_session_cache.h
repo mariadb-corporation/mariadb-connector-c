@@ -53,6 +53,12 @@ void ma_tls_session_add(const uchar *key, SSL_SESSION *tls_session,
    rejected one of them - it means that others won't work either. */
 void ma_tls_session_clear(const uchar *key);
 
+/* Drop everything cached for this connection identity. Used when the
+   authentication failed: a resumed TLS session restores the certificates
+   of its original handshake, and what a plugin cached did not lead to a
+   successful login either. */
+void ma_session_cache_delete(const uchar *key);
+
 /* A copy of what this plugin cached for this connection identity,
    NULL when there is nothing. The caller owns it and can free it or
    pass to ma_session_cache_plugin_data_set(). */

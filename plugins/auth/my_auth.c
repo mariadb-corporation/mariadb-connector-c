@@ -955,6 +955,7 @@ retry:
 err:
   free(mysql->plugin_data);
   mysql->plugin_data= 0;
+  ma_session_cache_delete(session_key);
   return 1;
 ok:
   if (mysql->plugin_data)
