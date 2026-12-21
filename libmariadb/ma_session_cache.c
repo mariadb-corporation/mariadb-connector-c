@@ -45,6 +45,16 @@
 */
 #define MA_TLS_MAX_CACHED_SESSIONS 1024
 
+/*
+  How many connection identities are kept.
+
+  The key includes the user and the password, so an application that
+  connects as many users, or a password that is changed now and then,
+  adds entries that are never used again. When the cache is full, the
+  least recently used entry is dropped.
+*/
+#define MA_SESSION_CACHE_MAX_ENTRIES 1024
+
 /* One TLS session ticket, linked in a list */
 typedef struct st_ma_tls_session
 {
@@ -67,11 +77,51 @@ typedef struct st_ma_cache_entry
   char plugin_name[MA_PLUGIN_NAME_LEN];
   MA_PLUGIN_DATA *plugin_data;
 
+  /* the list of all entries, the least recently used first */
+  struct st_ma_cache_entry *lru_prev, *lru_next;
+
   uchar key[MA_SHA256_HASH_SIZE];
 } MA_CACHE_ENTRY;
 
 static MA_HASHTBL session_cache;
 static pthread_mutex_t LOCK_session_cache;
+static MA_CACHE_ENTRY *lru_first, *lru_last;
+
+static void ma_cache_entry_unlink(MA_CACHE_ENTRY *entry)
+{
+  if (entry->lru_prev)
+    entry->lru_prev->lru_next= entry->lru_next;
+  else
+    lru_first= entry->lru_next;
+  if (entry->lru_next)
+    entry->lru_next->lru_prev= entry->lru_prev;
+  else
+    lru_last= entry->lru_prev;
+}
+
+static void ma_cache_entry_link_last(MA_CACHE_ENTRY *entry)
+{
+  entry->lru_next= NULL;
+  if ((entry->lru_prev= lru_last))
+    lru_last->lru_next= entry;
+  else
+    lru_first= entry;
+  lru_last= entry;
+}
+
+/* The entry of a connection identity, or NULL. The lock must be held. */
+static MA_CACHE_ENTRY *ma_cache_entry_find(const uchar *key)
+{
+  MA_CACHE_ENTRY *entry;
+
+  if ((entry= ma_hashtbl_search(&session_cache, key, MA_SHA256_HASH_SIZE)) &&
+      entry != lru_last)
+  {
+    ma_cache_entry_unlink(entry);
+    ma_cache_entry_link_last(entry);
+  }
+  return entry;
+}
 
 /* Unlink the oldest session. Freed by the caller outside the lock. */
 static MA_TLS_SESSION *ma_tls_session_remove_first(MA_CACHE_ENTRY *entry)
@@ -106,10 +156,17 @@ static MA_CACHE_ENTRY *ma_cache_entry_find_or_add(const uchar *key)
 {
   MA_CACHE_ENTRY *entry;
 
-  if ((entry= ma_hashtbl_search(&session_cache, key, MA_SHA256_HASH_SIZE)))
+  if ((entry= ma_cache_entry_find(key)))
     return entry;
 
   /* once per connection identity, this one is not on the hot path */
+  if (session_cache.records >= MA_SESSION_CACHE_MAX_ENTRIES)
+  {
+    MA_CACHE_ENTRY *oldest= lru_first;
+    ma_cache_entry_unlink(oldest);
+    ma_hashtbl_delete(&session_cache, (uchar *)oldest);
+  }
+
   if (!(entry= (MA_CACHE_ENTRY *)calloc(1, sizeof(MA_CACHE_ENTRY))))
     return NULL;
 
@@ -119,8 +176,9 @@ static MA_CACHE_ENTRY *ma_cache_entry_find_or_add(const uchar *key)
   if (ma_hashtbl_insert(&session_cache, (uchar *)entry))
   {
     free(entry);
-    entry= NULL;
+    return NULL;
   }
+  ma_cache_entry_link_last(entry);
   return entry;
 }
 
@@ -150,6 +208,7 @@ void ma_session_cache_deinit(void)
   if (!ma_hashtbl_inited(&session_cache))
     return;
   ma_hashtbl_free(&session_cache);
+  lru_first= lru_last= NULL;
   pthread_mutex_destroy(&LOCK_session_cache);
 }
 
@@ -164,7 +223,7 @@ SSL_SESSION *ma_tls_session_take(const uchar *key)
     return NULL;
 
   pthread_mutex_lock(&LOCK_session_cache);
-  if ((entry= ma_hashtbl_search(&session_cache, key, MA_SHA256_HASH_SIZE)))
+  if ((entry= ma_cache_entry_find(key)))
   {
     while (!ssl_session && (tls= ma_tls_session_remove_first(entry)))
     {
@@ -248,7 +307,10 @@ void ma_session_cache_delete(const uchar *key)
 
   pthread_mutex_lock(&LOCK_session_cache);
   if ((entry= ma_hashtbl_search(&session_cache, key, MA_SHA256_HASH_SIZE)))
+  {
+    ma_cache_entry_unlink(entry);
     ma_hashtbl_delete(&session_cache, (uchar *)entry);
+  }
   pthread_mutex_unlock(&LOCK_session_cache);
 }
 
@@ -267,7 +329,7 @@ MA_PLUGIN_DATA *ma_session_cache_plugin_data_dup(const uchar *key,
     return NULL;
 
   pthread_mutex_lock(&LOCK_session_cache);
-  if ((entry= ma_hashtbl_search(&session_cache, key, MA_SHA256_HASH_SIZE)) &&
+  if ((entry= ma_cache_entry_find(key)) &&
       entry->plugin_data && !strcmp(entry->plugin_name, plugin) &&
       (pd= (MA_PLUGIN_DATA *)malloc(entry->plugin_data->length)))
     memcpy(pd, entry->plugin_data, entry->plugin_data->length);
