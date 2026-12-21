@@ -25,6 +25,7 @@
 #include <ma_pthread.h>
 #include <ma_common.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <ma_hash.h>
 #include <ma_crypt.h>
 #include <ma_session_cache.h>
@@ -323,6 +324,24 @@ static void cache_key_add_str(MA_HASH_CTX *ctx, const char *str)
 }
 
 /*
+  A file or directory is identified by its name and by its stat() data,
+  so one that was replaced or modified at the same path gives another key
+*/
+static void cache_key_add_file(MA_HASH_CTX *ctx, const char *path)
+{
+  struct stat st;
+
+  cache_key_add_str(ctx, path);
+  if (!path || stat(path, &st))
+    memset(&st, 0, sizeof(st));
+  cache_key_add_int(ctx, (uint32)st.st_dev);
+  cache_key_add_int(ctx, (uint32)st.st_ino);
+  cache_key_add_int(ctx, (uint32)st.st_size);
+  cache_key_add_int(ctx, (uint32)st.st_mtime);
+  cache_key_add_int(ctx, (uint32)st.st_ctime);
+}
+
+/*
   Build the cache key of a connection.
 
   Everything that decides what the server is and who we are to it has to be
@@ -343,13 +362,13 @@ my_bool ma_session_cache_key(MYSQL *mysql, uchar *key)
   cache_key_add_int(ctx, mysql->port);
   cache_key_add_str(ctx, mysql->unix_socket);
   cache_key_add_int(ctx, mysql->options.protocol);
-  cache_key_add_str(ctx, mysql->options.ssl_ca);
-  cache_key_add_str(ctx, mysql->options.ssl_capath);
-  cache_key_add_str(ctx, mysql->options.ssl_cert);
-  cache_key_add_str(ctx, mysql->options.ssl_key);
+  cache_key_add_file(ctx, mysql->options.ssl_ca);
+  cache_key_add_file(ctx, mysql->options.ssl_capath);
+  cache_key_add_file(ctx, mysql->options.ssl_cert);
+  cache_key_add_file(ctx, mysql->options.ssl_key);
   cache_key_add_str(ctx, mysql->options.ssl_cipher);
-  cache_key_add_str(ctx, ext->ssl_crl);
-  cache_key_add_str(ctx, ext->ssl_crlpath);
+  cache_key_add_file(ctx, ext->ssl_crl);
+  cache_key_add_file(ctx, ext->ssl_crlpath);
   cache_key_add_str(ctx, ext->tls_version);
   cache_key_add_str(ctx, ext->tls_fp);
   cache_key_add_str(ctx, ext->tls_fp_list);
