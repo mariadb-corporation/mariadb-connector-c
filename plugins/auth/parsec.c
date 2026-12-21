@@ -52,6 +52,9 @@
 #define CLIENT_RESPONSE_LENGTH    (CHALLENGE_SCRAMBLE_LENGTH + ED25519_SIG_LENGTH)
 #define PARSEC_ITER_FACTOR_MAX    20
 
+/* Older servers require the salt request before the signature */
+#define SIGN_FIRST_SERVER_VERSION 130300
+
 /* Conservative constant proposed in CONC-838 */
 #define PBKDF2_ROUNDS_PER_MS (262144.0 / 225.0)
 #define SERVER_CONNECT_TIMEOUT_DEFAULT 10
@@ -235,7 +238,7 @@ static int auth(MYSQL_PLUGIN_VIO *vio, MYSQL *mysql)
   memcpy(signed_msg.server_scramble, serv_scramble, CHALLENGE_SCRAMBLE_LENGTH);
   random_bytes(signed_msg.response.client_scramble, CHALLENGE_SCRAMBLE_LENGTH);
 
-  if (cached)
+  if (cached && mysql_get_server_version(mysql) >= SIGN_FIRST_SERVER_VERSION)
   {
     /* Sign straight away to save a round-trip. */
     if (ed25519_sign(signed_msg.start, CHALLENGE_SCRAMBLE_LENGTH * 2,
@@ -258,25 +261,29 @@ static int auth(MYSQL_PLUGIN_VIO *vio, MYSQL *mysql)
   if (pkt_len != 2 + CHALLENGE_SALT_LENGTH || params->algorithm != 'P')
     return CR_OK_HANDSHAKE_COMPLETE;
 
-  max_iter_factor= get_max_iter_factor(mysql);
+  /* the key derived with the same salt and iterations is cached */
+  if (!cached || memcmp(&cached->params, params, 2 + CHALLENGE_SALT_LENGTH))
+  {
+    max_iter_factor= get_max_iter_factor(mysql);
 
-  if (params->iterations > max_iter_factor)
-    return CR_AUTH_PLUGIN_ERR;
+    if (params->iterations > max_iter_factor)
+      return CR_AUTH_PLUGIN_ERR;
 
-  if (!cached && !(cached= (struct Cached_key *)malloc(sizeof(*cached))))
-    return CR_OUT_OF_MEMORY;
-  cached->header.length= sizeof(*cached);
-  mysql->plugin_data= &cached->header;
+    if (!cached && !(cached= (struct Cached_key *)malloc(sizeof(*cached))))
+      return CR_OUT_OF_MEMORY;
+    cached->header.length= sizeof(*cached);
+    mysql->plugin_data= &cached->header;
 
-  if (compute_derived_key(mysql->passwd, pwlen, params, cached->priv_key))
-    return CR_AUTH_PLUGIN_ERR;
+    if (compute_derived_key(mysql->passwd, pwlen, params, cached->priv_key))
+      return CR_AUTH_PLUGIN_ERR;
+
+    memcpy(&cached->params, params, 2 + CHALLENGE_SALT_LENGTH);
+  }
 
   if (ed25519_sign(signed_msg.start, CHALLENGE_SCRAMBLE_LENGTH * 2,
                    cached->priv_key, signed_msg.response.signature,
-                   params->pub_key))
+                   cached->params.pub_key))
     return CR_AUTH_PLUGIN_ERR;
-
-  cached->params= *params;
 
   if (vio->write_packet(vio, signed_msg.response.start,
                         sizeof signed_msg.response) != 0)
