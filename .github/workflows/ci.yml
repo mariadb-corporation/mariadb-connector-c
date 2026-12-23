@@ -3,7 +3,7 @@ name: Run CI Tests
 
 on:
   push:
-    branches: ['3.*']
+    branches: ['3.*', 'pingkai-master', 'release-*']
   pull_request:
   workflow_dispatch:
   schedule:
@@ -20,6 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     if: |
       github.event_name != 'schedule' ||
+      startsWith(github.ref, 'refs/heads/pingkai-master') ||
       startsWith(github.ref, 'refs/heads/3.4')  ||
       startsWith(github.ref, 'refs/heads/3.2')  ||
       startsWith(github.ref, 'refs/heads/3.1')
@@ -45,6 +46,12 @@ jobs:
           - version: '11.8'  
             ps: '--ps-protocol'
     steps:
+      - name: Checkout current connector revision
+        uses: actions/checkout@v6
+        with:
+          path: connector-src
+          fetch-depth: 1
+
       - name: Retrieve server ${{ matrix.server.version }}
         shell: bash
         run: |
@@ -53,26 +60,14 @@ jobs:
         env:
           server_branch: ${{ matrix.server.version }}
 
-      - name: Update libmariadb submodule for PR
-        if: github.event_name == 'pull_request'
+      - name: Update libmariadb submodule from checkout
         shell: bash
         run: |
           cd ./workdir-server
-          git submodule update --init --remote libmariadb
+          git submodule update --init libmariadb
           cd libmariadb
-          git fetch origin ${{ github.event.pull_request.head.sha }}
+          git fetch "${GITHUB_WORKSPACE}/connector-src" HEAD
           git checkout -qf FETCH_HEAD
-
-      - name: Update libmariadb submodule for non-PR
-        if: github.event_name != 'pull_request'
-        shell: bash
-        run: |
-          cd ./workdir-server
-          git submodule set-branch -b ${{ github.ref_name }} libmariadb
-          git submodule sync
-          git submodule update --init --remote libmariadb
-          cd libmariadb
-          git checkout ${{ github.sha }}
 
       - name: install ubuntu/macos requirement
         run: |
@@ -196,7 +191,11 @@ jobs:
         shell: bash
         run: |
           cd unittest/libmariadb
-          ctest -V --output-on-failure
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            ctest -C RelWithDebInfo -V --output-on-failure
+          else
+            ctest -V --output-on-failure
+          fi
         env:
           MARIADB_CC_TEST: 1
           MYSQL_TEST_TLS: 0
