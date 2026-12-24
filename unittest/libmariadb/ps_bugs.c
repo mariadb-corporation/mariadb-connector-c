@@ -22,6 +22,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
 */
 #include "my_test.h"
+#include "ma_common.h"
 #include <math.h>
 
 #define MY_INT64_NUM_DECIMAL_DIGITS 21
@@ -34,6 +35,9 @@ static int cmp_double(double *a, double *b)
   return *a == *b;
   return OK;
 }
+
+#define METADATA_CACHE_ENABLED(mysql) \
+(!(mysql->server_capabilities & CLIENT_MYSQL) && (mysql->extension->mariadb_server_capabilities & (MARIADB_CLIENT_CACHE_METADATA >> 32)))
 
 /* Test BUG#1115 (incorrect string parameter value allocation) */
 
@@ -6988,7 +6992,62 @@ static int test_conc908(MYSQL *mysql)
   return OK;
 }
 
+static int test_conc910(MYSQL *mysql)
+{
+  MYSQL_STMT *stmt;
+  MYSQL_FIELD *orig, *small;
+  unsigned int orig_count, orig_cached;
+  const char *sql= "SELECT 1, 2, 3";
+  int rc, exec_rc;
+  unsigned int exec_errno;
+
+  if (!METADATA_CACHE_ENABLED(mysql)) {
+    diag("Server doesn't support metadata caching");
+    return SKIP;
+  }
+
+  stmt= mysql_stmt_init(mysql);
+  rc= mysql_stmt_prepare(stmt, SL(sql));
+  check_stmt_rc(rc, stmt);
+
+  rc= mysql_stmt_execute(stmt);
+  check_stmt_rc(rc, stmt);
+  rc= mysql_stmt_store_result(stmt);
+  check_stmt_rc(rc, stmt);
+  mysql_stmt_free_result(stmt);
+
+  FAIL_IF(stmt->field_count != 3 || !stmt->fields, "unexpected cached metadata");
+  FAIL_IF(stmt->cached_field_count != 3, "cached_field_count not set");
+
+  /* tamper: the cache holds one column, field_count is 0 (SP case) */
+  orig= stmt->fields;
+  orig_count= stmt->field_count;
+  orig_cached= stmt->cached_field_count;
+  small= (MYSQL_FIELD *) calloc(1, sizeof(MYSQL_FIELD));
+  memcpy(small, orig, sizeof(MYSQL_FIELD));
+  stmt->fields= small;
+  stmt->field_count= 0;
+  stmt->cached_field_count= 1;          /* consistent with the array */
+
+  exec_rc= mysql_stmt_execute(stmt);
+  exec_errno= mysql_stmt_errno(stmt);
+  diag("execute rc=%d errno=%u %s", exec_rc, exec_errno,
+       mysql_stmt_error(stmt));
+
+  /* restore, so that mysql_stmt_close() frees the right memory */
+  stmt->fields= orig;
+  stmt->field_count= orig_count;
+  stmt->cached_field_count= orig_cached;
+  free(small);
+  mysql_stmt_close(stmt);
+
+  FAIL_IF(!exec_rc, "execute accepted 3 columns with only 1 cached");
+  FAIL_IF(exec_errno != CR_MALFORMED_PACKET, "expected CR_MALFORMED_PACKET");
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
+  {"test_conc910", test_conc910, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc908", test_conc908, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc903", test_conc903, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc912", test_conc912, TEST_CONNECTION_NEW, 0, NULL, NULL},

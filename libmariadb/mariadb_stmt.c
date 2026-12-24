@@ -1955,8 +1955,11 @@ my_bool mthd_stmt_get_result_metadata(MYSQL_STMT *stmt)
                                                    7 + ma_extended_type_info_rows(stmt->mysql))))
     return(1);
   if (!(stmt->fields= unpack_fields(stmt->mysql, result, fields_ma_alloc_root,
-          stmt->field_count, 0)))
+          stmt->field_count, 0))) {
+    stmt->cached_field_count= 0;
     return(1);
+  }
+  stmt->cached_field_count= stmt->field_count;
   return(0);
 }
 
@@ -2004,7 +2007,7 @@ int STDCALL mysql_stmt_prepare(MYSQL_STMT *stmt, const char *query, unsigned lon
     ma_free_root(&((MADB_STMT_EXTENSION *)stmt->extension)->fields_ma_alloc_root, MYF(0));
 
     stmt->param_count= 0;
-    stmt->field_count= 0;
+    stmt->field_count= stmt->cached_field_count= 0;
     stmt->fields= NULL;
     stmt->params= NULL;
 
@@ -2128,6 +2131,7 @@ static int madb_alloc_stmt_fields(MYSQL_STMT *stmt)
   {
     /* Column info was sent by server */
     stmt->field_count= mysql->field_count;
+    stmt->cached_field_count= 0;
     ma_free_root(fields_ma_alloc_root, MYF(0));
     if (!(stmt->fields= ma_duplicate_resultset_metadata(
               mysql->fields, mysql->field_count,
@@ -2136,6 +2140,9 @@ static int madb_alloc_stmt_fields(MYSQL_STMT *stmt)
       stmt_set_error(stmt, CR_OUT_OF_MEMORY, SQLSTATE_UNKNOWN, 0);
       return(1);
     }
+
+    stmt->cached_field_count= mysql->field_count;
+
     if (!(stmt->bind= (MYSQL_BIND *) ma_alloc_root(
         fields_ma_alloc_root, stmt->field_count * sizeof(MYSQL_BIND))))
     {
@@ -2186,7 +2193,7 @@ static my_bool ma_stmt_adopt_metadata(MYSQL_STMT *stmt)
   ma_free_root(root, MYF(0));
   stmt->bind= NULL;
   stmt->fields= NULL;
-  stmt->field_count= 0;
+  stmt->field_count= stmt->cached_field_count= 0;
   stmt->bind_result_done= 0;
 
   if (!(stmt->bind= (MYSQL_BIND *)ma_alloc_root(root, sizeof(MYSQL_BIND) * count)) ||
@@ -2224,7 +2231,7 @@ static my_bool ma_stmt_adopt_metadata(MYSQL_STMT *stmt)
       return 1;
     }
   }
-  stmt->field_count= count;   /* last, so a failure leaves it at 0 */
+  stmt->field_count= stmt->cached_field_count= count;   /* last, so a failure leaves it at 0 */
   return 0;
 }
 
@@ -2251,7 +2258,8 @@ int mthd_stmt_read_execute_response(MYSQL_STMT *stmt)
       Column info was not sent by server, copy
       from stmt->fields
     */
-    if (!stmt->fields)
+    if (!stmt->fields ||
+        (mysql->field_count != stmt->cached_field_count))
     {
       stmt_set_error(stmt, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, 0);
       return 1;

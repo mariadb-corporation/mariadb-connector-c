@@ -207,6 +207,7 @@ struct st_mysql_stmt
   ps_param_callback param_callback;
   size_t request_length;
   unsigned char result_callback_type;
+  unsigned int cached_field_count;
 };
 
 typedef void (*ps_field_fetch_func)(MYSQL_BIND *r_param, const MYSQL_FIELD * field, unsigned char **row);
