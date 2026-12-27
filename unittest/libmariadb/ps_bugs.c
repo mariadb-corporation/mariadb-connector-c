@@ -6866,7 +6866,78 @@ static int test_conc903(MYSQL *mysql)
   return OK;
 }
 
+/* CONC-908: TIME parameters with 256 hours or more */
+static int test_conc908(MYSQL *mysql)
+{
+  struct {
+    unsigned int day, hour;
+    my_bool neg;
+    unsigned long second_part;
+    const char *expected;
+  } tests[]= {
+    {0, 23,  0, 0,      "23:15:10"},
+    {0, 24,  0, 0,      "24:15:10"},
+    {0, 255, 0, 0,      "255:15:10"},
+    {0, 256, 0, 0,      "256:15:10"},
+    {0, 300, 1, 0,      "-300:15:10"},
+    {0, 838, 0, 0,      "838:15:10"},
+    {0, 300, 0, 500000, "300:15:10.500000"},
+    {1, 6,   0, 0,      "30:15:10"},
+    {1, 30,  0, 0,      "54:15:10"},
+    {0, 0,   0, 0,      NULL}
+  };
+  int i;
+
+  for (i= 0; tests[i].expected; i++)
+  {
+    MYSQL_STMT *stmt= mysql_stmt_init(mysql);
+    MYSQL_BIND bind;
+    MYSQL_TIME tm;
+    char buffer[30];
+    int rc;
+
+    memset(&tm, 0, sizeof(tm));
+    tm.day= tests[i].day;
+    tm.hour= tests[i].hour;
+    tm.minute= 15;
+    tm.second= 10;
+    tm.second_part= tests[i].second_part;
+    tm.neg= tests[i].neg;
+    tm.time_type= MYSQL_TIMESTAMP_TIME;
+
+    memset(&bind, 0, sizeof(bind));
+    bind.buffer_type= MYSQL_TYPE_TIME;
+    bind.buffer= &tm;
+    rc= mysql_stmt_prepare(stmt, SL("SELECT CAST(? AS CHAR)"));
+    check_stmt_rc(rc, stmt);
+    rc= mysql_stmt_bind_param(stmt, &bind);
+    check_stmt_rc(rc, stmt);
+    rc= mysql_stmt_execute(stmt);
+    check_stmt_rc(rc, stmt);
+
+    memset(&bind, 0, sizeof(bind));
+    memset(buffer, 0, sizeof(buffer));
+    bind.buffer_type= MYSQL_TYPE_STRING;
+    bind.buffer= buffer;
+    bind.buffer_length= sizeof(buffer) - 1;
+    rc= mysql_stmt_bind_result(stmt, &bind);
+    check_stmt_rc(rc, stmt);
+    rc= mysql_stmt_fetch(stmt);
+    check_stmt_rc(rc, stmt);
+    mysql_stmt_close(stmt);
+
+    if (strncmp(buffer, tests[i].expected, strlen(tests[i].expected)))
+    {
+      diag("day %u, hour %u: expected %s, got %s", tests[i].day, tests[i].hour,
+           tests[i].expected, buffer);
+      return FAIL;
+    }
+  }
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
+  {"test_conc908", test_conc908, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
   {"test_conc903", test_conc903, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc912", test_conc912, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc902", test_conc902, TEST_CONNECTION_NEW, 0, NULL, NULL},
