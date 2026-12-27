@@ -2351,6 +2351,44 @@ static int test_bug4030(MYSQL *mysql)
   return OK;
 }
 
+/* CONC-919: a TIME value of 24 hours or more must not hold the days twice */
+static int test_conc919(MYSQL *mysql)
+{
+  enum enum_field_types types[]= {MYSQL_TYPE_TIME, MYSQL_TYPE_DATETIME,
+                                  MYSQL_TYPE_TIMESTAMP, MYSQL_TYPE_DATE};
+  size_t i;
+
+  for (i= 0; i < sizeof(types) / sizeof(types[0]); i++)
+  {
+    MYSQL_STMT *stmt= mysql_stmt_init(mysql);
+    MYSQL_BIND bind;
+    MYSQL_TIME tm;
+    int rc;
+
+    rc= mysql_stmt_prepare(stmt, SL("SELECT TIME'-30:15:10'"));
+    check_stmt_rc(rc, stmt);
+    rc= mysql_stmt_execute(stmt);
+    check_stmt_rc(rc, stmt);
+
+    memset(&bind, 0, sizeof(bind));
+    memset(&tm, 0, sizeof(tm));
+    bind.buffer_type= types[i];
+    bind.buffer= &tm;
+    bind.buffer_length= sizeof(tm);
+    rc= mysql_stmt_bind_result(stmt, &bind);
+    check_stmt_rc(rc, stmt);
+    rc= mysql_stmt_fetch(stmt);
+    check_stmt_rc(rc, stmt);
+    mysql_stmt_close(stmt);
+
+    diag("buffer type %d: neg %d, day %u, hour %u, minute %u, second %u",
+         types[i], tm.neg, tm.day, tm.hour, tm.minute, tm.second);
+    FAIL_IF(!tm.neg || tm.day != 0 || tm.hour != 30 || tm.minute != 15 ||
+            tm.second != 10, "expected -30:15:10 with day 0");
+  }
+  return OK;
+}
+
 static int test_bug4079(MYSQL *mysql)
 {
   MYSQL_STMT *stmt;
@@ -6941,6 +6979,7 @@ struct my_tests_st my_tests[] = {
   {"test_bug3796", test_bug3796, TEST_CONNECTION_DEFAULT, 0, NULL , NULL},
   {"test_bug4026", test_bug4026, TEST_CONNECTION_DEFAULT, 0, NULL , NULL},
   {"test_bug4030", test_bug4030, TEST_CONNECTION_DEFAULT, 0, NULL , NULL},
+  {"test_conc919", test_conc919, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
   {"test_bug4079", test_bug4079, TEST_CONNECTION_DEFAULT, 0, NULL , NULL},
   {"test_bug4172", test_bug4172, TEST_CONNECTION_DEFAULT, 0, NULL , NULL},
   {"test_bug4231", test_bug4231, TEST_CONNECTION_DEFAULT, 0, NULL , NULL},
