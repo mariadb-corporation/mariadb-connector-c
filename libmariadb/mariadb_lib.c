@@ -96,6 +96,7 @@ static my_bool mysql_client_init=0;
 static void mysql_close_options(MYSQL *mysql);
 static void ma_clear_session_state(MYSQL *mysql);
 static int parse_connection_string(MYSQL *mysql, const char *unused, const char *conn_str, ssize_t len);
+static int disable_local_infile(MYSQL *mysql, const char *unused, const char *value, ssize_t len);
 extern void release_configuration_dirs();
 extern char **get_default_configuration_dirs();
 extern my_bool  ma_init_done;
@@ -738,7 +739,7 @@ struct st_default_options mariadb_defaults[] =
   {{MARIADB_OPT_INTERACTIVE}, MARIADB_OPTION_NONE, "interactive-timeout"},
   {{MYSQL_OPT_CONNECT_TIMEOUT}, MARIADB_OPTION_INT, "connect-timeout"},
   {{MYSQL_OPT_LOCAL_INFILE}, MARIADB_OPTION_INT, "local-infile"},
-  {{0}, 0 ,"disable-local-infile",},
+  {{.option_func=disable_local_infile}, MARIADB_OPTION_FUNC, "disable-local-infile"},
   {{MYSQL_OPT_SSL_CIPHER}, MARIADB_OPTION_STR, "ssl-cipher"},
   {{MYSQL_OPT_MAX_ALLOWED_PACKET}, MARIADB_OPTION_SIZET, "max-allowed-packet"},
   {{MYSQL_OPT_NET_BUFFER_LENGTH}, MARIADB_OPTION_SIZET, "net-buffer-length"},
@@ -905,6 +906,21 @@ static int ma_parse_bool(const char *value, my_bool *result)
     return 0;
   }
   return 1;
+}
+
+/*
+  Handles disable-local-infile. A false value leaves local infile as it is,
+  every other value, also an unrecognized one, turns it off.
+*/
+static int disable_local_infile(MYSQL *mysql, const char *unused __attribute__((unused)),
+                                const char *value, ssize_t len __attribute__((unused)))
+{
+  my_bool disable= 1;
+  unsigned int local_infile= 0;
+
+  if (!ma_parse_bool(value, &disable) && !disable)
+    return 0;
+  return mysql_optionsv(mysql, MYSQL_OPT_LOCAL_INFILE, &local_infile);
 }
 
 my_bool _mariadb_set_conf_option(MYSQL *mysql, const char *config_option, const char *config_value)
