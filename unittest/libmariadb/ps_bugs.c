@@ -6875,27 +6875,39 @@ static int test_conc908(MYSQL *mysql)
     unsigned long second_part;
     const char *expected;
   } tests[]= {
-    {0, 23,  0, 0,      "23:15:10"},
-    {0, 24,  0, 0,      "24:15:10"},
-    {0, 255, 0, 0,      "255:15:10"},
-    {0, 256, 0, 0,      "256:15:10"},
-    {0, 300, 1, 0,      "-300:15:10"},
-    {0, 838, 0, 0,      "838:15:10"},
+    {0, 23,  0, 0,      "23:15:10.000000"},
+    {0, 24,  0, 0,      "24:15:10.000000"},
+    {0, 255, 0, 0,      "255:15:10.000000"},
+    {0, 256, 0, 0,      "256:15:10.000000"},
+    {0, 300, 1, 0,      "-300:15:10.000000"},
+    {0, 838, 0, 0,      "838:15:10.000000"},
     {0, 300, 0, 500000, "300:15:10.500000"},
-    {1, 6,   0, 0,      "30:15:10"},
-    {1, 30,  0, 0,      "54:15:10"},
+    {1, 6,   0, 0,      "30:15:10.000000"},
+    {1, 30,  0, 0,      "54:15:10.000000"},
     {0, 0,   0, 0,      NULL}
   };
-  int i;
+  MYSQL_STMT *stmt= mysql_stmt_init(mysql);
+  MYSQL_BIND bind[2];
+  MYSQL_TIME tm;
+  MYSQL_RES *result;
+  MYSQL_ROW row;
+  int i, rc;
+
+  rc= mysql_query(mysql, "CREATE TEMPORARY TABLE test_conc908 (id INT, t TIME(6))");
+  check_mysql_rc(rc, mysql);
+  rc= mysql_stmt_prepare(stmt, SL("INSERT INTO test_conc908 VALUES (?, ?)"));
+  check_stmt_rc(rc, stmt);
+
+  memset(bind, 0, sizeof(bind));
+  bind[0].buffer_type= MYSQL_TYPE_LONG;
+  bind[0].buffer= &i;
+  bind[1].buffer_type= MYSQL_TYPE_TIME;
+  bind[1].buffer= &tm;
+  rc= mysql_stmt_bind_param(stmt, bind);
+  check_stmt_rc(rc, stmt);
 
   for (i= 0; tests[i].expected; i++)
   {
-    MYSQL_STMT *stmt= mysql_stmt_init(mysql);
-    MYSQL_BIND bind;
-    MYSQL_TIME tm;
-    char buffer[30];
-    int rc;
-
     memset(&tm, 0, sizeof(tm));
     tm.day= tests[i].day;
     tm.hour= tests[i].hour;
@@ -6904,35 +6916,29 @@ static int test_conc908(MYSQL *mysql)
     tm.second_part= tests[i].second_part;
     tm.neg= tests[i].neg;
     tm.time_type= MYSQL_TIMESTAMP_TIME;
-
-    memset(&bind, 0, sizeof(bind));
-    bind.buffer_type= MYSQL_TYPE_TIME;
-    bind.buffer= &tm;
-    rc= mysql_stmt_prepare(stmt, SL("SELECT CAST(? AS CHAR)"));
-    check_stmt_rc(rc, stmt);
-    rc= mysql_stmt_bind_param(stmt, &bind);
-    check_stmt_rc(rc, stmt);
     rc= mysql_stmt_execute(stmt);
     check_stmt_rc(rc, stmt);
+  }
+  mysql_stmt_close(stmt);
 
-    memset(&bind, 0, sizeof(bind));
-    memset(buffer, 0, sizeof(buffer));
-    bind.buffer_type= MYSQL_TYPE_STRING;
-    bind.buffer= buffer;
-    bind.buffer_length= sizeof(buffer) - 1;
-    rc= mysql_stmt_bind_result(stmt, &bind);
-    check_stmt_rc(rc, stmt);
-    rc= mysql_stmt_fetch(stmt);
-    check_stmt_rc(rc, stmt);
-    mysql_stmt_close(stmt);
-
-    if (strncmp(buffer, tests[i].expected, strlen(tests[i].expected)))
+  rc= mysql_query(mysql, "SELECT t FROM test_conc908 ORDER BY id");
+  check_mysql_rc(rc, mysql);
+  result= mysql_store_result(mysql);
+  FAIL_IF(!result, "Invalid result set");
+  for (i= 0; tests[i].expected; i++)
+  {
+    row= mysql_fetch_row(result);
+    if (!row || !row[0] || strcmp(row[0], tests[i].expected))
     {
       diag("day %u, hour %u: expected %s, got %s", tests[i].day, tests[i].hour,
-           tests[i].expected, buffer);
+           tests[i].expected, row && row[0] ? row[0] : "NULL");
+      mysql_free_result(result);
       return FAIL;
     }
   }
+  mysql_free_result(result);
+  rc= mysql_query(mysql, "DROP TEMPORARY TABLE test_conc908");
+  check_mysql_rc(rc, mysql);
   return OK;
 }
 
