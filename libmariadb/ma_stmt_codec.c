@@ -309,6 +309,7 @@ static int parse_time(const char *str, size_t length, const char **end_ptr, MYSQ
   int err= 0;
   const char *p = str;
   const char *end = str + length;
+  const char *frac;
   size_t frac_len;
   int ret=1;
 
@@ -337,20 +338,19 @@ static int parse_time(const char *str, size_t length, const char **end_ptr, MYSQ
     goto end;
 
   p++;
-  frac_len = MIN(6,end-p);
+  frac = p;
 
-  tm->second_part = my_strtoui(p, frac_len, &p, &err);
+  tm->second_part = my_strtoui(p, MIN(6,end-p), &p, &err);
   if (err)
     goto end;
 
+  /* Scale by the number of digits, the string may continue with other text.*/
+  frac_len = p - frac;
   if (frac_len < 6)
     tm->second_part *= frac_mul[frac_len];
 
-  ret = 0;
-
   /* Consume whole fractional part, even after 6 digits.*/
-  p += frac_len;
-  while(p < *end_ptr)
+  while(p < end)
   {
     if (*p < '0' || *p > '9')
       break;
