@@ -556,7 +556,7 @@ void *ma_tls_init(MYSQL *mysql)
 #else
   if (!(ctx= SSL_CTX_new(SSLv23_client_method())))
 #endif
-    goto error;
+    goto set_error;
   if (mysql->options.extension) 
     options= ma_tls_version_options(mysql->options.extension->tls_version);
   SSL_CTX_set_options(ctx, options ? options : default_options);
@@ -567,19 +567,21 @@ void *ma_tls_init(MYSQL *mysql)
   }
 
   if (!(ssl= SSL_new(ctx)))
-    goto error;
+    goto set_error;
 
 #if !defined(OPENSSL_NO_TLSEXT)
   if (mysql->host && !ma_is_ip_address(mysql->host))
     if (!SSL_set_tlsext_host_name(ssl, mysql->host))
-      goto error;
+      goto set_error;
 #endif
 
   if (!SSL_set_app_data(ssl, mysql))
-    goto error;
+    goto set_error;
 
   pthread_mutex_unlock(&LOCK_openssl_config);
   return (void *)ssl;
+set_error:
+  ma_tls_set_error(mysql);
 error:
   pthread_mutex_unlock(&LOCK_openssl_config);
   if (ctx)
