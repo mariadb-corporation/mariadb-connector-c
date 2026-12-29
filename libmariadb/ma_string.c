@@ -1,5 +1,5 @@
 /* Copyright (C) 2000 MySQL AB & MySQL Finland AB & TCX DataKonsult AB
-                 2016 MariaDB Corporation AB
+                 2016, 2026, MariaDB plc.
 
    This library is free software; you can redistribute it and/or
    modify it under the terms of the GNU Library General Public
@@ -98,7 +98,7 @@ my_bool ma_dynstr_append_quoted(DYNAMIC_STRING *str,
 {
   size_t additional= str->alloc_increment;
   size_t lim= additional;
-  uint i;
+  size_t i;
 
   if (ma_dynstr_realloc(str, len + additional + 2))
     return TRUE;
@@ -110,7 +110,7 @@ my_bool ma_dynstr_append_quoted(DYNAMIC_STRING *str,
     {
       if (!lim)
       {
-        if (ma_dynstr_realloc(str, additional))
+        if (ma_dynstr_realloc(str, additional + len - i + 1))
           return TRUE;
         lim= additional;
       }

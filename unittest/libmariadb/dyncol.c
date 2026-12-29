@@ -1,5 +1,6 @@
 /*
 Copyright (c) 2013 Monty Program AB. All rights reserved.
+Copyright (c) 2026, MariaDB plc.
 
 This program is free software; you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published
@@ -851,8 +852,110 @@ static int test_dyncol_oob_string_quoted(MYSQL *unused __attribute__((unused)))
   return OK;
 }
 
+/* Pack a value as a column "1" and convert the column to JSON */
+static int dyncol_value_to_json(DYNAMIC_COLUMN_VALUE *val, DYNAMIC_STRING *json)
+{
+  DYNAMIC_COLUMN col;
+  MYSQL_LEX_STRING name= {(char *) "1", 1};
+  int rc;
+
+  mariadb_dyncol_init(&col);
+  memset(json, 0, sizeof(*json));
+  rc= mariadb_dyncol_create_many_named(&col, 1, &name, val, 0);
+  if (rc == ER_DYNCOL_OK)
+    rc= mariadb_dyncol_json(&col, json);
+  mariadb_dyncol_free(&col);
+  return rc;
+}
+
+/* Character set of string values in mariadb_dyncol_json() */
+static int test_dyncol_json_charset(MYSQL *unused __attribute__((unused)))
+{
+  static const struct
+  {
+    uint cs;
+    const char *str, *json;
+    my_bool convert;              /* needs iconv */
+  } t[]=
+  {
+    {33, "a",                "{\"1\":\"a\"}",                0}, /* utf8mb3_general_ci */
+    {83, "\xC3\xA9",         "{\"1\":\"\xC3\xA9\"}",         0}, /* utf8mb3_bin */
+    {45, "\xF0\x9F\x98\x80", "{\"1\":\"\xF0\x9F\x98\x80\"}", 0}, /* utf8mb4_general_ci */
+    {46, "a",                "{\"1\":\"a\"}",                0}, /* utf8mb4_bin */
+    {8,  "",                 "{\"1\":\"\"}",                 0}, /* latin1 */
+    {8,  "a",                "{\"1\":\"a\"}",                1},
+    {8,  "\xE9\xE9\xE9",     "{\"1\":\"\xC3\xA9\xC3\xA9\xC3\xA9\"}", 1}
+  };
+  DYNAMIC_COLUMN_VALUE val;
+  DYNAMIC_COLUMN col;
+  DYNAMIC_STRING s;
+  char quotes[1000];
+  uint i, nr= 1;
+  int rc, rc2;
+
+  for (i= 0; i < sizeof(t)/sizeof(t[0]); i++)
+  {
+    memset(&val, 0, sizeof(val));
+    val.type= DYN_COL_STRING;
+    val.x.string.value.str= (char *) t[i].str;
+    val.x.string.value.length= strlen(t[i].str);
+    val.x.string.charset= mariadb_get_charset_by_nr(t[i].cs);
+
+    rc= dyncol_value_to_json(&val, &s);
+    if (rc == ER_DYNCOL_OK)
+    {
+      FAIL_IF(s.length != strlen(t[i].json) ||
+              memcmp(s.str, t[i].json, s.length), "wrong JSON");
+    }
+    else
+    {
+      diag("value %u: rc=%d", i, rc);
+      FAIL_IF(!t[i].convert || rc != ER_DYNCOL_UNKNOWN_CHARSET,
+              "unexpected error");
+    }
+    ma_dynstr_free(&s);
+
+    /* the same value without quotes, appended to a non-empty string */
+    ma_init_dynamic_string(&s, "x", 0, 10);
+    rc2= mariadb_dyncol_val_str(&s, &val, mariadb_get_charset_by_nr(45), 0);
+    FAIL_IF(rc2 != rc, "unexpected result of mariadb_dyncol_val_str()");
+    if (rc2 == ER_DYNCOL_OK)
+    {
+      FAIL_IF(s.length != strlen(t[i].json) - 7 ||
+              s.str[0] != 'x' ||
+              memcmp(s.str + 1, t[i].json + 6, s.length - 1), "wrong string");
+    }
+    ma_dynstr_free(&s);
+
+    /* the same value in a nested column */
+    mariadb_dyncol_init(&col);
+    FAIL_IF(mariadb_dyncol_create_many_num(&col, 1, &nr, &val, 0), "create");
+    val.type= DYN_COL_DYNCOL;
+    val.x.string.value.str= col.str;
+    val.x.string.value.length= col.length;
+    FAIL_IF(dyncol_value_to_json(&val, &s) != rc,
+            "unexpected result for a nested column");
+    ma_dynstr_free(&s);
+    mariadb_dyncol_free(&col);
+  }
+
+  memset(quotes, '"', sizeof(quotes));
+  memset(&val, 0, sizeof(val));
+  val.type= DYN_COL_STRING;
+  val.x.string.value.str= quotes;
+  val.x.string.value.length= sizeof(quotes);
+  val.x.string.charset= mariadb_get_charset_by_nr(45);
+  ma_init_dynamic_string(&s, NULL, 0, 10);
+  rc= mariadb_dyncol_val_str(&s, &val, mariadb_get_charset_by_nr(45), '"');
+  FAIL_IF(rc != ER_DYNCOL_OK || s.length != 2 * sizeof(quotes) + 2,
+          "wrong length of the quoted string");
+  ma_dynstr_free(&s);
+  return OK;
+}
+
 
 struct my_tests_st my_tests[] = {
+  {"test_dyncol_json_charset", test_dyncol_json_charset, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_dyncol_oob_string_quoted", test_dyncol_oob_string_quoted,   TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_dyncol_oob_uint_read", test_dyncol_oob_uint_read,   TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_dyncol_oob_double_read", test_dyncol_oob_double_read, TEST_CONNECTION_NONE, 0, NULL, NULL},

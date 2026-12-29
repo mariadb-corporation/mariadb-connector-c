@@ -1,6 +1,6 @@
 /* Copyright (c) 2011,2013  Monty Program Ab;
    Copyright (c) 2011,2012 Oleksandr Byelkin
-                 2013, 2022 MariaDB Corporation AB
+                 2013, 2026, MariaDB plc.
 
    Redistribution and use in source and binary forms, with or without
    modification, are permitted provided that the following conditions are
@@ -3836,6 +3836,14 @@ end:
   return(rc);
 }
 
+/* Check whether a string in one charset is also valid in another as is */
+static my_bool dyncol_charset_compatible(MARIADB_CHARSET_INFO *from,
+                                         MARIADB_CHARSET_INFO *to)
+{
+  return !strcmp(from->csname, to->csname) ||
+         (!strcmp(from->csname, "utf8mb3") && !strcmp(to->csname, "utf8mb4"));
+}
+
 enum enum_dyncol_func_result
 mariadb_dyncol_val_str(DYNAMIC_STRING *str, DYNAMIC_COLUMN_VALUE *val,
                        MARIADB_CHARSET_INFO *cs, char quote)
@@ -3868,17 +3876,17 @@ mariadb_dyncol_val_str(DYNAMIC_STRING *str, DYNAMIC_COLUMN_VALUE *val,
       {
         char *alloc= NULL;
         char *from= val->x.string.value.str;
-        ulong bufflen;
-        my_bool conv= ((val->x.string.charset == cs) || 
-                       !strcmp(val->x.string.charset->name, cs->name));
+        size_t bufflen;
+        my_bool conv;
         my_bool rc;
         len= val->x.string.value.length;
-        bufflen= (ulong)(len * (conv ? cs->char_maxlen : 1));
+        conv= len && !dyncol_charset_compatible(val->x.string.charset, cs);
+        bufflen= len * (conv ? cs->char_maxlen : 1);
         if (ma_dynstr_realloc(str, bufflen))
             return ER_DYNCOL_RESOURCE;
 
         // guaranty UTF-8 string for value
-        if (!conv)
+        if (conv)
         {
 #ifndef LIBMARIADB
           uint dumma_errors;
@@ -3888,17 +3896,21 @@ mariadb_dyncol_val_str(DYNAMIC_STRING *str, DYNAMIC_COLUMN_VALUE *val,
           if (!quote)
           {
             /* convert to the destination */
-            str->length+=
+            len=
 #ifndef LIBMARIADB
-              copy_and_convert_extended(str->str, bufflen,
+              copy_and_convert_extended(str->str + str->length, bufflen,
                                                     cs,
                                                     from, (uint32)len,
                                                     val->x.string.charset,
                                                     &dumma_errors);
 #else
               mariadb_convert_string(from, &len, val->x.string.charset,
-                                     str->str, (size_t *)&bufflen, cs, &dumma_errors);
+                                     str->str + str->length, &bufflen, cs,
+                                     &dumma_errors);
+            if (len == (size_t) -1)
+              return ER_DYNCOL_UNKNOWN_CHARSET;
 #endif
+            str->length+= len;
             return ER_DYNCOL_OK;
           }
           if ((alloc= (char *)malloc(bufflen)))
@@ -3911,7 +3923,12 @@ mariadb_dyncol_val_str(DYNAMIC_STRING *str, DYNAMIC_COLUMN_VALUE *val,
                                         &dumma_errors);
 #else
               mariadb_convert_string(from, &len, val->x.string.charset,
-                                     alloc, (size_t *)&bufflen, cs, &dumma_errors);
+                                     alloc, &bufflen, cs, &dumma_errors);
+              if (len == (size_t) -1)
+              {
+                free(alloc);
+                return ER_DYNCOL_UNKNOWN_CHARSET;
+              }
 #endif
             from= alloc;
           }
@@ -4220,7 +4237,7 @@ mariadb_dyncol_json_internal(DYNAMIC_COLUMN *str, DYNAMIC_STRING *json,
       memset(&dc, 0, sizeof(dc));
       dc.str= val.x.string.value.str;
       dc.length= val.x.string.value.length;
-      if (mariadb_dyncol_json_internal(&dc, json, lvl + 1) < 0)
+      if ((rc= mariadb_dyncol_json_internal(&dc, json, lvl + 1)) < 0)
       {
         dc.str= NULL; dc.length= 0;
         goto err;
@@ -4230,7 +4247,7 @@ mariadb_dyncol_json_internal(DYNAMIC_COLUMN *str, DYNAMIC_STRING *json,
     else
     {
       if ((rc= mariadb_dyncol_val_str(json, &val,
-                                      ma_charset_utf8_general_ci, '"')) < 0)
+                                      mariadb_get_charset_by_nr(45), '"')) < 0)
         goto err;
     }
   }
