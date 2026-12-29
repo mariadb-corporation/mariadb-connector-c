@@ -953,12 +953,12 @@ mariadb_rpl_extract_rows(MARIADB_RPL *rpl,
 
           h_len= *metadata++;
 
-          if (pos + h_len > end)
+          if (h_len < 1 || h_len > 4 || pos + h_len > end)
             goto malformed_packet;
           b_len= uintNkorr(h_len, pos);
           pos+= h_len;
 
-          if (pos + b_len > end)
+          if (b_len > (size_t)(end - pos))
             goto malformed_packet;
           if (rpl_alloc_set_string_and_len(row_event, &column->val.str, pos, (size_t)b_len))
             goto mem_error;

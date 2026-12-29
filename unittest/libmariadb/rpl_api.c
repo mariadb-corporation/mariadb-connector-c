@@ -1327,7 +1327,7 @@ static int test_mariadb_heartbeat_event(MYSQL *my __attribute__((unused)))
 
 /*
   Extract one row with one column. If the row is valid, *value is
-  the fractional part of a temporal value.
+  the fractional part of a temporal value or the length of a blob.
 */
 static my_bool extract_value(MARIADB_RPL *rpl, uchar type, uchar metadata,
                              const char *data, size_t len, size_t *value)
@@ -1355,7 +1355,9 @@ static my_bool extract_value(MARIADB_RPL *rpl, uchar type, uchar metadata,
   if ((row= mariadb_rpl_extract_rows(rpl, tm_event, row_event)))
   {
     MARIADB_RPL_VALUE *column= row->columns;
-    if (type == MYSQL_TYPE_TIMESTAMP2)
+    if (type == MYSQL_TYPE_BLOB)
+      *value= column->val.str.length;
+    else if (type == MYSQL_TYPE_TIMESTAMP2)
       *value= column->val.ts.second_part;
     else
       *value= column->val.tm.second_part;
@@ -1370,7 +1372,7 @@ static my_bool extract_value(MARIADB_RPL *rpl, uchar type, uchar metadata,
 /* Rows of any length up to the complete one, only the latter is valid */
 static int test_conc925(MYSQL *my __attribute__((unused)))
 {
-  /* data is a null bitmap and a value */
+  /* data is a null bitmap and a value, blobs in "wrong" have a wrong length */
   static const struct
   {
     uchar type, metadata;
@@ -1387,7 +1389,23 @@ static int test_conc925(MYSQL *my __attribute__((unused)))
     {MYSQL_TYPE_DATETIME2, 5, "\0\x99\x9f\x82\x10\x83\x01\xe2\x3a", 9, 123450},
     {MYSQL_TYPE_TIMESTAMP2, 2, "\0\x5a\x01\x01\x01\x0c", 6, 120000},
     {MYSQL_TYPE_TIMESTAMP2, 4, "\0\x5a\x01\x01\x01\x04\xd2", 7, 123400},
-    {MYSQL_TYPE_TIMESTAMP2, 6, "\0\x5a\x01\x01\x01\x01\xe2\x40", 8, 123456}
+    {MYSQL_TYPE_TIMESTAMP2, 6, "\0\x5a\x01\x01\x01\x01\xe2\x40", 8, 123456},
+    {MYSQL_TYPE_BLOB, 1, "\0\x03" "abc", 5, 3},
+    {MYSQL_TYPE_BLOB, 4, "\0\x03\0\0\0" "abc", 8, 3}
+  };
+  static const struct
+  {
+    uchar metadata;
+    const char *data;
+    size_t len;
+  } wrong[]=
+  {
+    {1, "\0\xff" "abc", 5},
+    {4, "\0\xff\xff\xff\xff" "abc", 8},
+    {0, "\0" "abc", 4},
+    {5, "\0\0\0\0\0\0", 6},
+    {8, "\0\x03\0\0\0\0\0\0\0" "abc", 12},
+    {8, "\0\xff\xff\xff\xff\xff\xff\xff\xff" "abc", 12}
   };
   MARIADB_RPL *rpl= mariadb_rpl_init_ex(NULL, MARIADB_RPL_VERSION);
   size_t i, len, value;
@@ -1405,6 +1423,11 @@ static int test_conc925(MYSQL *my __attribute__((unused)))
             "valid row was rejected");
     FAIL_IF(value != valid[i].value, "wrong value");
   }
+
+  for (i= 0; i < sizeof(wrong)/sizeof(wrong[0]); i++)
+    FAIL_IF(extract_value(rpl, MYSQL_TYPE_BLOB, wrong[i].metadata,
+                          wrong[i].data, wrong[i].len, &value),
+            "wrong blob length was accepted");
 
   mariadb_rpl_close(rpl);
   return OK;
