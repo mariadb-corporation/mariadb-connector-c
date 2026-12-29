@@ -1,5 +1,5 @@
 /************************************************************************************
-    Copyright (C) 2018,2022 MariaDB Corporation AB
+    Copyright (C) 2018, 2026, MariaDB plc.
 
    This library is free software; you can redistribute it and/or
    modify it under the terms of the GNU Library General Public
@@ -432,28 +432,32 @@ static uint8_t rpl_metadata_size(enum enum_field_types field_type)
   }
 }
 
-static uint8_t ma_rpl_get_second_part(MYSQL_TIME *tm, uchar *ptr, uchar *metadata)
+/* Read the fractional part of a temporal value and advance *ptr past it */
+static my_bool ma_rpl_get_second_part(MYSQL_TIME *tm, uchar **ptr, uchar *end,
+                                      uint8_t decimals)
 {
-  switch(metadata[0])
+  uchar *pos= *ptr;
+  uint8_t len= decimals > 6 ? 0 : (decimals + 1) / 2;
+
+  if (end - pos < len)
+    return 1;
+
+  switch(len)
   {
-    case 0:
-      tm->second_part= 0;
-      return 0;
     case 1:
+      tm->second_part= (uint32_t)pos[0] * 10000;
+      break;
     case 2:
-      tm->second_part= (uint32_t)ptr[0] * 10000;
-      return 1;
+      tm->second_part= myisam_sint2korr(pos) * 100;
+      break;
     case 3:
-    case 4:
-      tm->second_part= myisam_sint2korr(ptr) * 100;
-      return 2;
-    case 5:
-    case 6:
-      tm->second_part= myisam_sint3korr(ptr);
-      return 3;
+      tm->second_part= myisam_sint3korr(pos);
+      break;
     default:
-      return 0;
+      tm->second_part= 0;
   }
+  *ptr= pos + len;
+  return 0;
 }
 
 MARIADB_RPL_ROW * STDCALL
@@ -751,7 +755,6 @@ mariadb_rpl_extract_rows(MARIADB_RPL *rpl,
         case MYSQL_TYPE_TIMESTAMP2:
         {
           MYSQL_TIME tm= {0};
-          size_t sp_len;
 
           if (pos + 4 > end)
             goto malformed_packet;
@@ -762,11 +765,8 @@ mariadb_rpl_extract_rows(MARIADB_RPL *rpl,
           if (metadata >= metadata_end)
             goto malformed_packet;
 
-          sp_len = ma_rpl_get_second_part(&tm, pos, metadata);
-          if (pos + sp_len > end)
+          if (ma_rpl_get_second_part(&tm, &pos, end, *metadata++))
             goto malformed_packet;
-          pos+= sp_len;
-          metadata++;
           column->val.ts.second_part= tm.second_part;
           break;
         }
@@ -826,7 +826,6 @@ mariadb_rpl_extract_rows(MARIADB_RPL *rpl,
         {
           MYSQL_TIME *tm= &column->val.tm;
           int64_t t_val;
-          size_t sp_len;
 
           if (pos + 3 > end)
             goto malformed_packet;
@@ -843,11 +842,8 @@ mariadb_rpl_extract_rows(MARIADB_RPL *rpl,
 
           if (metadata >= metadata_end)
              goto malformed_packet;
-          sp_len = ma_rpl_get_second_part(tm, pos, metadata);
-          if (pos + sp_len > end)
+          if (ma_rpl_get_second_part(tm, &pos, end, *metadata++))
             goto malformed_packet;
-          pos+= sp_len;
-          metadata++;
           tm->time_type= MYSQL_TIMESTAMP_TIME;
           column->field_type= MYSQL_TYPE_TIME;
           break;
@@ -879,7 +875,6 @@ mariadb_rpl_extract_rows(MARIADB_RPL *rpl,
         {
           MYSQL_TIME *tm= &column->val.tm;
           uint64_t dt_val, date_part, time_part;
-          size_t sp_len;
 
           if (pos + 5 > end)
             goto malformed_packet;
@@ -902,11 +897,8 @@ mariadb_rpl_extract_rows(MARIADB_RPL *rpl,
 
           if (metadata >= metadata_end)
             goto malformed_packet;
-          sp_len = ma_rpl_get_second_part(tm, pos, metadata);
-          if (pos + sp_len > end)
+          if (ma_rpl_get_second_part(tm, &pos, end, *metadata++))
             goto malformed_packet;
-          pos+= sp_len;
-          metadata++;
           break;
         }
 

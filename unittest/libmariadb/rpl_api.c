@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2018 MariaDB Corporation AB
+Copyright (c) 2018, 2026, MariaDB plc.
 
 The MySQL Connector/C is licensed under the terms of the GPLv2
 <http://www.gnu.org/licenses/old-licenses/gpl-2.0.html>, like most
@@ -1325,9 +1325,95 @@ static int test_mariadb_heartbeat_event(MYSQL *my __attribute__((unused)))
   return ret;
 }
 
+/*
+  Extract one row with one column. If the row is valid, *value is
+  the fractional part of a temporal value.
+*/
+static my_bool extract_value(MARIADB_RPL *rpl, uchar type, uchar metadata,
+                             const char *data, size_t len, size_t *value)
+{
+  MARIADB_RPL_EVENT *tm_event, *row_event;
+  MARIADB_RPL_ROW *row;
+  void *row_data;
+
+  tm_event= (MARIADB_RPL_EVENT *)calloc(1, sizeof(*tm_event));
+  row_event= (MARIADB_RPL_EVENT *)calloc(1, sizeof(*row_event));
+  row_data= malloc(len);
+  memcpy(row_data, data, len);
+
+  tm_event->event_type= TABLE_MAP_EVENT;
+  tm_event->event.table_map.column_count= 1;
+  tm_event->event.table_map.column_types.str= (char *)&type;
+  tm_event->event.table_map.column_types.length= 1;
+  tm_event->event.table_map.metadata.str= (char *)&metadata;
+  tm_event->event.table_map.metadata.length= 1;
+
+  row_event->event_type= WRITE_ROWS_EVENT_V1;
+  row_event->event.rows.row_data= row_data;
+  row_event->event.rows.row_data_size= len;
+
+  if ((row= mariadb_rpl_extract_rows(rpl, tm_event, row_event)))
+  {
+    MARIADB_RPL_VALUE *column= row->columns;
+    if (type == MYSQL_TYPE_TIMESTAMP2)
+      *value= column->val.ts.second_part;
+    else
+      *value= column->val.tm.second_part;
+  }
+
+  mariadb_free_rpl_event(row_event);
+  mariadb_free_rpl_event(tm_event);
+  free(row_data);
+  return row != NULL;
+}
+
+/* Rows of any length up to the complete one, only the latter is valid */
+static int test_conc925(MYSQL *my __attribute__((unused)))
+{
+  /* data is a null bitmap and a value */
+  static const struct
+  {
+    uchar type, metadata;
+    const char *data;
+    size_t len, value;
+  } valid[]=
+  {
+    {MYSQL_TYPE_TIME2, 0, "\0\x80\x10\x83", 4, 0},
+    {MYSQL_TYPE_TIME2, 2, "\0\x80\x10\x83\x0c", 5, 120000},
+    {MYSQL_TYPE_TIME2, 4, "\0\x80\x10\x83\x04\xd2", 6, 123400},
+    {MYSQL_TYPE_TIME2, 6, "\0\x80\x10\x83\x01\xe2\x40", 7, 123456},
+    {MYSQL_TYPE_DATETIME2, 1, "\0\x99\x9f\x82\x10\x83\x0a", 7, 100000},
+    {MYSQL_TYPE_DATETIME2, 3, "\0\x99\x9f\x82\x10\x83\x04\xce", 8, 123000},
+    {MYSQL_TYPE_DATETIME2, 5, "\0\x99\x9f\x82\x10\x83\x01\xe2\x3a", 9, 123450},
+    {MYSQL_TYPE_TIMESTAMP2, 2, "\0\x5a\x01\x01\x01\x0c", 6, 120000},
+    {MYSQL_TYPE_TIMESTAMP2, 4, "\0\x5a\x01\x01\x01\x04\xd2", 7, 123400},
+    {MYSQL_TYPE_TIMESTAMP2, 6, "\0\x5a\x01\x01\x01\x01\xe2\x40", 8, 123456}
+  };
+  MARIADB_RPL *rpl= mariadb_rpl_init_ex(NULL, MARIADB_RPL_VERSION);
+  size_t i, len, value;
+
+  FAIL_IF(!rpl, "mariadb_rpl_init_ex() failed");
+
+  for (i= 0; i < sizeof(valid)/sizeof(valid[0]); i++)
+  {
+    for (len= 1; len < valid[i].len; len++)
+      FAIL_IF(extract_value(rpl, valid[i].type, valid[i].metadata,
+                            valid[i].data, len, &value),
+              "truncated row was accepted");
+    FAIL_IF(!extract_value(rpl, valid[i].type, valid[i].metadata,
+                           valid[i].data, len, &value),
+            "valid row was rejected");
+    FAIL_IF(value != valid[i].value, "wrong value");
+  }
+
+  mariadb_rpl_close(rpl);
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
   /* His test needs to be run first */
   {"test_binlog_available", test_binlog_available, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
+  {"test_conc925", test_conc925, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_heartbeat", test_mariadb_heartbeat_event, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
   {"test_mariadb_all_specific_events", test_mariadb_all_specific_events, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_mariadb_event_contents", test_mariadb_event_contents, TEST_CONNECTION_NONE, 0, NULL, NULL},
