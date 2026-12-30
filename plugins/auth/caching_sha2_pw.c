@@ -69,7 +69,7 @@
 */
 static unsigned char is_connection_secure(MYSQL *mysql)
 {
-  if (mysql->options.use_ssl ||
+  if (mysql->net.pvio->ctls != NULL ||
       mysql->net.pvio->type != PVIO_TYPE_SOCKET)
     return 1;
   return 0;

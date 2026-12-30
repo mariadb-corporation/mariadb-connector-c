@@ -2830,6 +2830,491 @@ static int test_conc912(MYSQL *unused __attribute__((unused)))
   return OK;
 }
 
+#define CONF_FILE "./conc897_test.cnf"
+
+struct bool_case {
+  const char *line;      /* line under test, written verbatim (incl. line ending) */
+  int preset;            /* value set by the preceding line */
+  int expected;          /* value expected after the line under test */
+  const char *comment;
+};
+
+static const struct bool_case cases[]= {
+  /* true values */
+  {"ssl-verify-server-cert=1\n",        0, 1, "=1"},
+  {"ssl-verify-server-cert=2\n",        0, 1, "non-zero int"},
+  {"ssl-verify-server-cert=256\n",      0, 1, "no truncation to my_bool"},
+  {"ssl-verify-server-cert=ON\n",       0, 1, "=ON (CONC-897)"},
+  {"ssl-verify-server-cert=on\n",       0, 1, "=on"},
+  {"ssl-verify-server-cert=TRUE\n",     0, 1, "=TRUE"},
+  {"ssl-verify-server-cert=True\n",     0, 1, "mixed case"},
+  {"ssl_verify_server_cert=ON\n",       0, 1, "underscore spelling"},
+  {"ssl-verify-server-cert = ON\n",     0, 1, "spaces around ="},
+  {"ssl-verify-server-cert=\"ON\"\n",   0, 1, "quoted value"},
+  {"ssl-verify-server-cert=ON   \n",    0, 1, "trailing spaces"},
+  {"ssl-verify-server-cert=ON\r\n",     0, 1, "CRLF line ending"},
+  {"ssl-verify-server-cert=ON",         0, 1, "last line, no newline"},
+  {"ssl-verify-server-cert=",           0, 1, "= no value"},
+
+  /* false values */
+  {"ssl-verify-server-cert=0\n",        1, 0, "=0"},
+  {"ssl-verify-server-cert=OFF\n",      1, 0, "=OFF"},
+  {"ssl-verify-server-cert=off\n",      1, 0, "=off"},
+  {"ssl-verify-server-cert=FALSE\n",    1, 0, "=FALSE"},
+  {"ssl-verify-server-cert=OFF\r\n",    1, 0, "OFF with CRLF"},
+
+  /* bare option (no '=') means true */
+  {"ssl-verify-server-cert\n",          0, 1, "bare, hyphens"},
+  {"ssl_verify_server_cert\n",          0, 1, "bare, underscores"},
+  {"ssl-verify-server-cert",            0, 1, "bare, last line, no newline"},
+  {"ssl-verify-server-cert   \n",       0, 1, "bare, trailing spaces"},
+  {"ssl-verify-server-cert\r\n",        0, 1, "bare, CRLF"},
+
+  /* empty value: treated as true by ma_parse_bool() */
+  {"ssl-verify-server-cert=\n",         0, 1, "empty value"},
+  {"ssl-verify-server-cert=\"\"\n",     0, 1, "empty quoted value"},
+
+  /* unrecognized values must leave the option unchanged, never reset it */
+  {"ssl-verify-server-cert=ONN\n",      1, 1, "typo keeps preset 1"},
+  {"ssl-verify-server-cert=ONN\n",      0, 0, "typo keeps preset 0"},
+  {"ssl-verify-server-cert=1abc\n",     0, 0, "trailing garbage"},
+  {"ssl-verify-server-cert=maybe\n",    1, 1, "garbage keeps preset 1"},
+  {NULL, 0, 0, NULL}
+};
+
+static int write_conf(const struct bool_case *c)
+{
+  FILE *f= fopen(CONF_FILE, "wb");            /* binary: keep \r\n as written */
+  if (!f)
+    return 1;
+  fputs("[client]\n", f);
+  fprintf(f, "ssl-verify-server-cert=%d\n", c->preset);
+  fputs(c->line, f);
+  fclose(f);
+  return 0;
+}
+
+static int test_conc897(MYSQL *unused __attribute__((unused)))
+{
+  int i, failed= 0;
+  unsigned int timeout= 1;
+
+
+  for (i= 0; cases[i].line; i++)
+  {
+    MYSQL *mysql= mysql_init(NULL);
+    my_bool val= (my_bool)-1;
+
+    FAIL_IF(!mysql, "mysql_init failed");
+    FAIL_IF(write_conf(&cases[i]), "cannot write option file");
+
+    mysql_options(mysql, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_READ_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_WRITE_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_READ_DEFAULT_FILE, CONF_FILE);
+    mysql_options(mysql, MYSQL_READ_DEFAULT_GROUP, "client");
+
+    /* Options are read before the socket is opened. The connect is expected to
+       fail, unless server listens on port 1 - CLIENT_REMEMBER_OPTIONS keeps options
+       so we can check them afterwards. */
+    if (mysql_real_connect(mysql, "127.0.0.1", NULL, NULL, NULL, 1, NULL,
+                           CLIENT_REMEMBER_OPTIONS))
+    {
+      diag("case %d (%s): unexpected successful connect", i, cases[i].comment);
+      mysql_close(mysql);
+      return FAIL;
+    }
+
+    if (mysql_get_optionv(mysql, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &val))
+    {
+      diag("case %d (%s): mysql_get_optionv failed", i, cases[i].comment);
+      failed++;
+    }
+    else if ((int)val != cases[i].expected)
+    {
+      diag("case %d (%s): line [%s] preset %d: expected %d, got %d",
+           i, cases[i].comment, cases[i].line, cases[i].preset,
+           cases[i].expected, (int)val);
+      failed++;
+    }
+    mysql_close(mysql);
+  }
+  remove(CONF_FILE);
+
+  FAIL_IF(failed, "boolean option file parsing failed");
+  return OK;
+}
+
+struct infile_case {
+  const char *line;      /* line under test, written verbatim */
+  unsigned int preset;   /* value set by the preceding line */
+  unsigned int expected; /* 1: CLIENT_LOCAL_FILES set, 0: cleared */
+  const char *comment;
+};
+
+static const struct infile_case infile_cases[]= {
+  /* off: the bug. With the 1-byte val_bool these depended on stack garbage */
+  {"local-infile=0\n",        1, 0, "=0"},
+  {"local-infile = 0\n",      1, 0, "spaces around ="},
+  {"local-infile=\"0\"\n",    1, 0, "quoted"},
+  {"local-infile=0   \n",     1, 0, "trailing spaces"},
+  {"local-infile=0\r\n",      1, 0, "CRLF"},
+  {"local-infile=0",          1, 0, "last line, no newline"},
+  {"local_infile=0\n",        1, 0, "underscore spelling"},
+
+  /* on */
+  {"local-infile=1\n",        0, 1, "=1"},
+  {"local-infile=2\n",        0, 1, "=2 (auto mode) must stay on"},
+  {"local-infile=1\r\n",      0, 1, "=1 CRLF"},
+
+  /* not recognized as true: must fail closed (option off) */
+  {"local-infile=ONN\n",      1, 0, "garbage -> off"},
+  {"local-infile\n",          1, 0, "bare option -> off (val_int stays 0)"},
+  {"local-infile=\n",         1, 0, "empty value -> off"},
+  {NULL, 0, 0, NULL}
+};
+
+static int write_infile_conf(const struct infile_case *c)
+{
+  FILE *f= fopen(CONF_FILE, "wb");
+  if (!f)
+    return 1;
+  fputs("[client]\n", f);
+  fprintf(f, "local-infile=%u\n", c->preset);
+  fputs(c->line, f);
+  fclose(f);
+  return 0;
+}
+
+/* Best effort: fill the stack with non-zero bytes so that an overread of a
+   1-byte local in a deeper frame is likely to see garbage without ASan. */
+static void __attribute__((noinline)) dirty_stack(void)
+{
+  volatile unsigned char buf[16384];
+  size_t i;
+  for (i= 0; i < sizeof(buf); i++)
+    buf[i]= 0xFF;
+}
+
+static int test_conc895(MYSQL *unused __attribute__((unused)))
+{
+  int i, failed= 0;
+  unsigned int timeout= 1;
+
+  for (i= 0; infile_cases[i].line; i++)
+  {
+    MYSQL *mysql= mysql_init(NULL);
+    unsigned int val= 0xDEADBEEF;
+
+    FAIL_IF(!mysql, "mysql_init failed");
+    FAIL_IF(write_infile_conf(&infile_cases[i]), "cannot write option file");
+
+    mysql_options(mysql, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_READ_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_WRITE_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_READ_DEFAULT_FILE, CONF_FILE);
+    mysql_options(mysql, MYSQL_READ_DEFAULT_GROUP, "client");
+
+    dirty_stack();
+
+    if (mysql_real_connect(mysql, "127.0.0.1", NULL, NULL, NULL, 1, NULL,
+                           CLIENT_REMEMBER_OPTIONS))
+    {
+      diag("case %d (%s): unexpected successful connect", i, infile_cases[i].comment);
+      mysql_close(mysql);
+      return FAIL;
+    }
+
+    if (mysql_get_optionv(mysql, MYSQL_OPT_LOCAL_INFILE, &val))
+    {
+      diag("case %d (%s): mysql_get_optionv failed", i, infile_cases[i].comment);
+      failed++;
+    }
+    else if (val != infile_cases[i].expected)
+    {
+      diag("case %d (%s): line [%s] preset %u: expected %u, got %u",
+           i, infile_cases[i].comment, infile_cases[i].line,
+           infile_cases[i].preset, infile_cases[i].expected, val);
+      failed++;
+    }
+    mysql_close(mysql);
+  }
+  remove(CONF_FILE);
+
+  FAIL_IF(failed, "local-infile option file parsing failed");
+  return OK;
+}
+
+/* CONC-XXX: compress=0, multi-statements=0, return-found-rows=0 in an option
+   file must not enable the option */
+
+#define CONF_FILE2 "./conc_flags_test.cnf"
+
+enum { OPT_COMPRESS, OPT_MULTI, OPT_FOUND_ROWS };
+
+struct flag_case {
+  int what;                    /* option under test */
+  const char *lines;           /* written after [client], verbatim */
+  int app_enables;             /* application enables the option before connecting */
+  int expected;                /* 1: option effective, 0: not */
+  const char *comment;
+};
+
+static const struct flag_case flag_cases[]= {
+  /* compress */
+  {OPT_COMPRESS, "compress=0\n",       0, 0, "compress=0 (initial bug)"},
+  {OPT_COMPRESS, "compress=OFF\n",     0, 0, "OFF"},
+  {OPT_COMPRESS, "compress=false\n",   0, 0, "false"},
+  {OPT_COMPRESS, "compress=0\r\n",     0, 0, "CRLF"},
+  {OPT_COMPRESS, "compress=foo\n",     0, 0, "unrecognized value: not enabled"},
+  {OPT_COMPRESS, "compress=1\n",       0, 1, "=1"},
+  {OPT_COMPRESS, "compress=ON\n",      0, 1, "ON"},
+  {OPT_COMPRESS, "compress=TRUE\n",    0, 1, "TRUE"},
+  {OPT_COMPRESS, "compress\n",         0, 1, "bare option"},
+  {OPT_COMPRESS, "compress",           0, 1, "bare option, last line, no newline"},
+  /* documented limitation: the file doesn't switch off what the application enabled */
+  {OPT_COMPRESS, "compress=0\n",       1, 1, "app enabled, file says 0: stays on"},
+
+  /* multi-statements and its alias */
+  {OPT_MULTI, "multi-statements=0\n",  0, 0, "multi-statements=0 (the bug)"},
+  {OPT_MULTI, "multi_statements=0\n",  0, 0, "underscore spelling"},
+  {OPT_MULTI, "multi-queries=0\n",     0, 0, "multi-queries=0"},
+  {OPT_MULTI, "multi-statements=OFF\n",0, 0, "OFF"},
+  {OPT_MULTI, "multi-statements=foo\n",0, 0, "unrecognized value: not enabled"},
+  {OPT_MULTI, "multi-statements=1\n",  0, 1, "=1"},
+  {OPT_MULTI, "multi-queries=ON\n",    0, 1, "multi-queries=ON"},
+  {OPT_MULTI, "multi-statements\n",    0, 1, "bare option"},
+
+  /* return-found-rows was already registered as MARIADB_OPTION_NONE */
+  {OPT_FOUND_ROWS, "return-found-rows=0\n",   0, 0, "return-found-rows=0"},
+  {OPT_FOUND_ROWS, "return-found-rows=OFF\n", 0, 0, "OFF"},
+  {OPT_FOUND_ROWS, "return-found-rows=1\n",   0, 1, "=1"},
+  {OPT_FOUND_ROWS, "return-found-rows\n",     0, 1, "bare option"},
+  {0, NULL, 0, 0, NULL}
+};
+
+static int is_compressed(MYSQL *m)
+{
+  MYSQL_RES *res;
+  MYSQL_ROW row;
+  int on= 0;
+
+  if (mysql_query(m, "SHOW SESSION STATUS LIKE 'Compression'") ||
+      !(res= mysql_store_result(m)))
+    return -1;
+  if ((row= mysql_fetch_row(res)) && row[1])
+    on= !strcmp(row[1], "ON");
+  mysql_free_result(res);
+  return on;
+}
+
+static int multi_runs(MYSQL *m)
+{
+  if (mysql_query(m, "SELECT 1; SELECT 2"))
+    return 0;                                /* fails with a syntax error */
+  do {
+    MYSQL_RES *res= mysql_store_result(m);
+    if (res)
+      mysql_free_result(res);
+  } while (mysql_next_result(m) == 0);
+  return 1;
+}
+
+/* UPDATE of a row that matches but doesn't change: 1 affected row only if
+   CLIENT_FOUND_ROWS is set */
+static int found_rows_on(MYSQL *m)
+{
+  if (mysql_query(m, "UPDATE t_conc_flags SET a= 1 WHERE a= 1"))
+    return -1;
+  return mysql_affected_rows(m) == 1;
+}
+
+static int test_conc893(MYSQL *setup)
+{
+  int i, failed= 0;
+
+  SKIP_MAXSCALE;
+  SKIP_MYSQL(setup);
+
+  FAIL_IF(mysql_query(setup, "DROP TABLE IF EXISTS t_conc_flags") ||
+          mysql_query(setup, "CREATE TABLE t_conc_flags (a INT)") ||
+          mysql_query(setup, "INSERT INTO t_conc_flags VALUES (1)"),
+          mysql_error(setup));
+
+  for (i= 0; flag_cases[i].lines; i++)
+  {
+    const struct flag_case *c= &flag_cases[i];
+    MYSQL *m= mysql_init(NULL);
+    FILE *f;
+    int actual= -1;
+
+    FAIL_IF(!m, "mysql_init failed");
+    FAIL_IF(!(f= fopen(CONF_FILE2, "wb")), "cannot write option file");
+    fputs("[client]\n", f);
+    fputs(c->lines, f);
+    fclose(f);
+
+    if (c->app_enables && c->what == OPT_COMPRESS)
+      mysql_options(m, MYSQL_OPT_COMPRESS, 0);
+
+    mysql_options(m, MYSQL_READ_DEFAULT_FILE, CONF_FILE2);
+    mysql_options(m, MYSQL_READ_DEFAULT_GROUP, "client");
+
+    if (!my_test_connect(m, hostname, username, password, schema,
+                         port, socketname, 0, 1))
+    {
+      diag("case %d (%s): connect failed: %s", i, c->comment, mysql_error(m));
+      mysql_close(m);
+      failed++;
+      continue;
+    }
+
+    switch (c->what) {
+    case OPT_COMPRESS:    actual= is_compressed(m); break;
+    case OPT_MULTI:       actual= multi_runs(m);    break;
+    case OPT_FOUND_ROWS:  actual= found_rows_on(m); break;
+    }
+
+    if (actual != c->expected)
+    {
+      diag("case %d (%s): [%s] expected %d, got %d",
+           i, c->comment, c->lines, c->expected, actual);
+      failed++;
+    }
+    mysql_close(m);
+  }
+
+  remove(CONF_FILE2);
+  mysql_query(setup, "DROP TABLE IF EXISTS t_conc_flags");
+  FAIL_IF(failed, "flag options in option file are wrong");
+  return OK;
+}
+
+/* row packet = 0xFFFFFF (MAX_PACKET_LENGTH) when the single value is
+   16777211 bytes: 4 bytes length-encoded prefix + value */
+#define MAXPKT_VALUE 16777211UL
+
+static int run_maxpacket_query(MYSQL *mysql, unsigned long n, char *ref)
+{
+  char query[256];
+  MYSQL_RES *res;
+  MYSQL_ROW row;
+  unsigned long *len;
+  int rc;
+
+  snprintf(query, sizeof(query),
+           "SELECT REPEAT('b', 10) UNION ALL SELECT REPEAT('a', %lu) "
+           "UNION ALL SELECT 'tail1' UNION ALL SELECT 'tail2'", n);
+  rc= mysql_query(mysql, query);
+  check_mysql_rc(rc, mysql);
+  res= mysql_store_result(mysql);
+  FAIL_IF(!res, "Invalid result set");
+
+  row= mysql_fetch_row(res); len= mysql_fetch_lengths(res);
+  FAIL_IF(!row || len[0] != 10, "wrong first row");
+  row= mysql_fetch_row(res); len= mysql_fetch_lengths(res);
+  FAIL_IF(!row || len[0] != n || memcmp(row[0], ref, n), "wrong big row");
+  row= mysql_fetch_row(res); len= mysql_fetch_lengths(res);
+  FAIL_IF(!row || len[0] != 5 || memcmp(row[0], "tail1", 5), "wrong row after big packet");
+  row= mysql_fetch_row(res); len= mysql_fetch_lengths(res);
+  FAIL_IF(!row || len[0] != 5 || memcmp(row[0], "tail2", 5), "wrong last row");
+  FAIL_IF(mysql_fetch_row(res), "unexpected extra row");
+  mysql_free_result(res);
+  return OK;
+}
+
+static int test_conc885(MYSQL *mysql_def)
+{
+  unsigned long n, old_max= 0, need= 64UL * 1024 * 1024;
+  my_bool changed= 0;
+  int rc, result= FAIL;
+  int compress;
+  char *ref= NULL;
+  MYSQL_RES *res;
+  MYSQL_ROW row;
+
+  rc= mysql_query(mysql_def, "SELECT @@global.max_allowed_packet");
+  check_mysql_rc(rc, mysql_def);
+  res= mysql_store_result(mysql_def);
+  row= mysql_fetch_row(res);
+  old_max= strtoul(row[0], NULL, 10);
+  mysql_free_result(res);
+
+  if (old_max < need)
+  {
+    if (mysql_query(mysql_def, "SET GLOBAL max_allowed_packet=67108864"))
+    {
+      diag("Can't set max_allowed_packet: %s", mysql_error(mysql_def));
+      return SKIP;
+    }
+    changed= 1;
+  }
+
+  ref= malloc(MAXPKT_VALUE + 8);
+  if (!ref)
+    goto end;
+  memset(ref, 'a', MAXPKT_VALUE + 8);
+
+  FAIL_IF(!ref, "Out of memory");
+  memset(ref, 'a', MAXPKT_VALUE + 8);
+
+  for (compress= 0; compress < 2; compress++)
+  {
+    MYSQL *mysql= mysql_init(NULL);
+    MYSQL_RES *res;
+    MYSQL_ROW row;
+
+    if (!my_test_connect(mysql, hostname, username, password, schema, port,
+                         socketname, compress ? CLIENT_COMPRESS : 0, 1))
+    {
+      diag("connect failed: %s", mysql_error(mysql));
+      mysql_close(mysql); free(ref);
+      return FAIL;
+    }
+
+    diag("compressed: %d", mysql->net.compress);
+
+    rc= mysql_query(mysql, "SELECT @@max_allowed_packet");
+    check_mysql_rc(rc, mysql);
+    res= mysql_store_result(mysql);
+    if (!res)
+      diag("errno=%u sqlstate=%s error=%s", mysql_errno(mysql),
+           mysql_sqlstate(mysql), mysql_error(mysql));
+    FAIL_IF(!res, "Invalid result set");
+    row= mysql_fetch_row(res);
+    if (strtoul(row[0], NULL, 10) < MAXPKT_VALUE + 16)
+    {
+      diag("max_allowed_packet too small, skipping");
+      mysql_free_result(res); mysql_close(mysql); free(ref);
+      return SKIP;
+    }
+    mysql_free_result(res);
+
+    /* packet sizes: MAX-2, MAX-1, MAX (needs trailing empty packet), MAX+1, MAX+2 */
+    for (n= MAXPKT_VALUE - 2; n <= MAXPKT_VALUE + 2; n++)
+    {
+      diag("compress=%d value length=%lu (row packet=%lu)", compress, n, n + 4);
+      if (run_maxpacket_query(mysql, n, ref) != OK)
+      {
+        mysql_close(mysql); free(ref);
+        FAIL_IF(1, "failure around maximum packet length");
+      }
+    }
+    mysql_close(mysql);
+  }
+  result= OK;
+
+end:
+  free(ref);
+  if (changed)
+  {
+    char q[64];
+    snprintf(q, sizeof(q), "SET GLOBAL max_allowed_packet=%lu", old_max);
+    mysql_query(mysql_def, q);
+  }
+  return result;
+}
+
 struct my_tests_st my_tests[] = {
   {"test_conc912", test_conc912, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
 #ifdef WIN32
@@ -2842,6 +3327,10 @@ struct my_tests_st my_tests[] = {
 #ifdef HAVE_test_conc748
   {"test_conc748", test_conc748, TEST_CONNECTION_NONE, 0, NULL, NULL},
 #endif
+  {"test_conc885", test_conc885, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
+  {"test_conc893", test_conc893, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
+  {"test_conc895", test_conc895, TEST_CONNECTION_NONE, 0, NULL, NULL},
+  {"test_conc897", test_conc897, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_conc505", test_conc505, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_conc632", test_conc632, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_status_callback", test_status_callback, TEST_CONNECTION_NONE, 0, NULL, NULL},

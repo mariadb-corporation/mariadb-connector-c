@@ -607,21 +607,26 @@ static void convert_froma_string(MYSQL_BIND *r_param, char *buffer, size_t len)
 
 static void convert_from_long(MYSQL_BIND *r_param, const MYSQL_FIELD *field, longlong val, my_bool is_unsigned)
 {
+  my_bool overflow= is_unsigned && (val  < 0);
+
   switch (r_param->buffer_type) {
     case MYSQL_TYPE_TINY:
       *(uchar *)r_param->buffer= (uchar)(val & 0xff);
-      *r_param->error= r_param->is_unsigned ? NUMERIC_TRUNCATION(val, 0, UINT_MAX8) : NUMERIC_TRUNCATION(val, INT_MIN8, INT_MAX8);
+      *r_param->error= overflow ||
+                       (r_param->is_unsigned ? NUMERIC_TRUNCATION(val, 0, UINT_MAX8) : NUMERIC_TRUNCATION(val, INT_MIN8, INT_MAX8));
       r_param->buffer_length= 1;
       break;
     case MYSQL_TYPE_SHORT:
     case MYSQL_TYPE_YEAR:
       shortstore(r_param->buffer, (short)(val & 0xffff));
-      *r_param->error= r_param->is_unsigned ? NUMERIC_TRUNCATION(val, 0, UINT_MAX16) : NUMERIC_TRUNCATION(val, INT_MIN16, INT_MAX16);
+      *r_param->error= overflow ||
+                       (r_param->is_unsigned ? NUMERIC_TRUNCATION(val, 0, UINT_MAX16) : NUMERIC_TRUNCATION(val, INT_MIN16, INT_MAX16));
       r_param->buffer_length= 2;
       break;
     case MYSQL_TYPE_LONG:
       longstore(r_param->buffer, (int32)(val & 0xffffffff));
-      *r_param->error= r_param->is_unsigned ? NUMERIC_TRUNCATION(val, 0, UINT_MAX32) : NUMERIC_TRUNCATION(val, INT_MIN32, INT_MAX32);
+      *r_param->error= overflow ||
+                       (r_param->is_unsigned ? NUMERIC_TRUNCATION(val, 0, UINT_MAX32) : NUMERIC_TRUNCATION(val, INT_MIN32, INT_MAX32));
       r_param->buffer_length= 4;
       break;
     case MYSQL_TYPE_LONGLONG:
@@ -906,11 +911,10 @@ static void convert_from_float(MYSQL_BIND *r_param, const MYSQL_FIELD *field, fl
       }
 
       /* check if ZEROFILL flag is active */
-      if (field->flags & ZEROFILL_FLAG)
+      if ((field->flags & ZEROFILL_FLAG) &&
+          (length < field->length) &&
+          (field->length <= MAX_DOUBLE_STRING_REP_LENGTH - 1))
       {
-        /* enough space available ? */
-        if (field->length < length || field->length > MAX_DOUBLE_STRING_REP_LENGTH - 1)
-          break;
         ma_bmove_upp(buff + field->length, buff + length, length);
         /* coverity[bad_memset] */
         memset((void*) buff, (int) '0', field->length - length);
@@ -983,9 +987,9 @@ static void convert_from_double(MYSQL_BIND *r_param, const MYSQL_FIELD *field, d
     break;
     case MYSQL_TYPE_FLOAT:
     {
-      float fval= (float)val;
+      const float fval= (float)val;
       memcpy(buf, &fval, sizeof(float));
-      *r_param->error= (*(float*)buf != fval);
+      *r_param->error= ((double)fval != val);
       r_param->buffer_length= 4;
     }
     break;
@@ -1006,11 +1010,10 @@ static void convert_from_double(MYSQL_BIND *r_param, const MYSQL_FIELD *field, d
      }
 
      /* check if ZEROFILL flag is active */
-     if (field->flags & ZEROFILL_FLAG)
+     if ((field->flags & ZEROFILL_FLAG) &&
+         (length < field->length) &&
+         (field->length <= MAX_DOUBLE_STRING_REP_LENGTH - 1))
      {
-       /* enough space available ? */
-       if (field->length < length || field->length > MAX_DOUBLE_STRING_REP_LENGTH - 1)
-         break;
        ma_bmove_upp(buff + field->length, buff + length, length);
        /* coverity[bad_memset] */
        memset((void*) buff, (int) '0', field->length - length);

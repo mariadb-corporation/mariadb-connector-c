@@ -503,9 +503,9 @@ mthd_my_send_cmd(MYSQL *mysql,enum enum_server_command command, const char *arg,
   {
     if ((mysql->options.client_flag & CLIENT_LOCAL_FILES) &&
          mysql->options.extension && mysql->extension->auto_local_infile == WAIT_FOR_QUERY &&
-         arg && (*arg == 'l' || *arg == 'L'))
+         arg && length > 0 && (*arg == 'l' || *arg == 'L'))
     {
-      if (strncasecmp(arg, "load", 4) == 0)
+      if (length >= 4 && strncasecmp(arg, "load", 4) == 0)
         mysql->extension->auto_local_infile= ACCEPT_FILE_REQUEST;
     }
   }
@@ -727,9 +727,9 @@ struct st_default_options mariadb_defaults[] =
 {
   {{MARIADB_OPT_PORT}, MARIADB_OPTION_INT,"port"},
   {{MARIADB_OPT_UNIXSOCKET}, MARIADB_OPTION_STR, "socket"},
-  {{MYSQL_OPT_COMPRESS}, MARIADB_OPTION_BOOL, "compress"},
+  {{MYSQL_OPT_COMPRESS}, MARIADB_OPTION_NONE, "compress"},
   {{MARIADB_OPT_PASSWORD}, MARIADB_OPTION_STR, "password"},
-  {{MYSQL_OPT_NAMED_PIPE}, MARIADB_OPTION_BOOL, "pipe"},
+  {{MYSQL_OPT_NAMED_PIPE}, MARIADB_OPTION_NONE, "pipe"},
   {{MYSQL_OPT_CONNECT_TIMEOUT}, MARIADB_OPTION_INT, "timeout"},
   {{MARIADB_OPT_USER}, MARIADB_OPTION_STR, "user"},
   {{MYSQL_INIT_COMMAND}, MARIADB_OPTION_STR, "init-command"},
@@ -748,16 +748,16 @@ struct st_default_options mariadb_defaults[] =
   {{MYSQL_SET_CHARSET_NAME}, MARIADB_OPTION_STR, "default-character-set"},
   {{MARIADB_OPT_INTERACTIVE}, MARIADB_OPTION_NONE, "interactive-timeout"},
   {{MYSQL_OPT_CONNECT_TIMEOUT}, MARIADB_OPTION_INT, "connect-timeout"},
-  {{MYSQL_OPT_LOCAL_INFILE}, MARIADB_OPTION_BOOL, "local-infile"},
+  {{MYSQL_OPT_LOCAL_INFILE}, MARIADB_OPTION_INT, "local-infile"},
   {{0}, 0 ,"disable-local-infile",},
   {{MYSQL_OPT_SSL_CIPHER}, MARIADB_OPTION_STR, "ssl-cipher"},
   {{MYSQL_OPT_MAX_ALLOWED_PACKET}, MARIADB_OPTION_SIZET, "max-allowed-packet"},
   {{MYSQL_OPT_NET_BUFFER_LENGTH}, MARIADB_OPTION_SIZET, "net-buffer-length"},
   {{MYSQL_OPT_PROTOCOL}, MARIADB_OPTION_INT, "protocol"},
   {{MYSQL_SHARED_MEMORY_BASE_NAME}, MARIADB_OPTION_STR,"shared-memory-base-name"},
-  {{MARIADB_OPT_MULTI_RESULTS}, MARIADB_OPTION_BOOL, "multi-results"},
-  {{MARIADB_OPT_MULTI_STATEMENTS}, MARIADB_OPTION_BOOL, "multi-statements"},
-  {{MARIADB_OPT_MULTI_STATEMENTS}, MARIADB_OPTION_BOOL, "multi-queries"},
+  {{MARIADB_OPT_MULTI_RESULTS}, MARIADB_OPTION_NONE, "multi-results"},
+  {{MARIADB_OPT_MULTI_STATEMENTS}, MARIADB_OPTION_NONE, "multi-statements"},
+  {{MARIADB_OPT_MULTI_STATEMENTS}, MARIADB_OPTION_NONE, "multi-queries"},
   {{MYSQL_SECURE_AUTH}, MARIADB_OPTION_BOOL, "secure-auth"},
   {{MYSQL_REPORT_DATA_TRUNCATION}, MARIADB_OPTION_BOOL, "report-data-truncation"},
   {{MYSQL_OPT_RECONNECT}, MARIADB_OPTION_BOOL, "reconnect"},
@@ -936,6 +936,41 @@ static int ma_parse_size(const char *str, size_t *res)
   return 0;
 }
 
+/* Parse a boolean option-file value.
+   the value may be specified as 1 or ON, TRUE to enable the option, or as 0 or OFF, FALSE to disable the option.
+   No value means also true
+   Returns 0 and sets *result on success, 1 if the value is not recognized. */
+static int ma_parse_bool(const char *value, my_bool *result)
+{
+  char *endptr;
+  long n;
+
+  if (!value || !*value)
+  {
+    *result= 1;
+    return 0;
+  }
+
+  n= strtol(value, &endptr, 10);
+  if (endptr != value && !*endptr)
+  {
+    *result= (n != 0);
+    return 0;
+  }
+
+  if (!strcasecmp(value, "on") || !strcasecmp(value, "true")) {
+    *result= 1;
+    return 0;
+  }
+
+  if (!strcasecmp(value, "off") || !strcasecmp(value, "false"))
+  {
+    *result= 0;
+    return 0;
+  }
+  return 1;
+}
+
 my_bool _mariadb_set_conf_option(MYSQL *mysql, const char *config_option, const char *config_value)
 {
     if (config_option)
@@ -970,8 +1005,11 @@ my_bool _mariadb_set_conf_option(MYSQL *mysql, const char *config_option, const 
                 }
                 case MARIADB_OPTION_BOOL:
                     val_bool = 0;
-                    if (config_value)
-                        val_bool = atoi(config_value);
+                    if (ma_parse_bool(config_value, &val_bool))
+                    {
+                      free(mutable_option);
+                      return 1;
+                    }
                     option_val = &val_bool;
                     break;
                 case MARIADB_OPTION_INT:
@@ -995,6 +1033,20 @@ my_bool _mariadb_set_conf_option(MYSQL *mysql, const char *config_option, const 
                         option_val = (void*)config_value;
                     break;
                 case MARIADB_OPTION_NONE:
+                    val_bool= 0;
+                    /* mysql_optionsv() ignores the argument for these options and
+                       always enables them, so only call it for a true value:
+                       "opt", "opt=1", "opt=ON" ... enable, "opt=0", "opt=OFF" ... don't */
+                    if (ma_parse_bool(config_value, &val_bool))
+                    {
+                        free(mutable_option);
+                        return 1;               /* unrecognized value */
+                    }
+                    if (!val_bool)
+                    {
+                        free(mutable_option);
+                        return 0;               /* false: nothing to enable */
+                    }
                     break;
                 }
 
@@ -1846,6 +1898,8 @@ MYSQL *mthd_my_real_connect(MYSQL *mysql, const char *host, const char *user,
   struct st_host *host_list= NULL;
   int connect_attempts= 0;
   ulong save_max_allowed_packet= max_allowed_packet;
+  char *is_zt;
+  size_t remaining;
 
   if (!mysql->methods)
     mysql->methods= &MARIADB_DEFAULT_METHODS;
@@ -1904,8 +1958,6 @@ MYSQL *mthd_my_real_connect(MYSQL *mysql, const char *host, const char *user,
 
     ma_get_host_list(host_copy, host_list, port);
   }
-
- 
 
   /* CONC-835: Restrict packet length to 1MB */
   if (mysql->options.max_allowed_packet)
@@ -2094,6 +2146,9 @@ restart:
   end= (char *)net->read_pos;
   end_pkt= (char *)net->read_pos + pkt_length;
 
+  if (end >= end_pkt)
+    goto malformed_packet;
+
   /* Check if version of protocol matches current one */
 
   mysql->protocol_version= end[0];
@@ -2124,19 +2179,25 @@ restart:
   mysql->port=port;
   client_flag|=mysql->options.client_flag;
 
-  if (strncmp(end, MA_RPL_VERSION_HACK, sizeof(MA_RPL_VERSION_HACK) - 1) == 0)
+  /* CONC-890: version string must be null terminated and there must be enough space
+               for thread_id, scramble and filler */
+  is_zt= memchr(end, 0, end_pkt - end);
+  if (!is_zt || end_pkt - (is_zt + 1) < 4 + 8 + 1) /* thread_id (4), scramble (8), filler (1) */
+    goto malformed_packet;
+
+  /* CONC-890 check as before, leaving is_zt pointing at the version's NUL */
   {
-    mysql->server_version= strdup(end + sizeof(MA_RPL_VERSION_HACK) - 1);
-  }
-  else
-  {
-    if (!(mysql->server_version= strdup(end)))
+    const char *ver= end;
+    if (strncmp(end, MA_RPL_VERSION_HACK, sizeof(MA_RPL_VERSION_HACK) - 1) == 0)
+      ver+= sizeof(MA_RPL_VERSION_HACK) - 1;
+
+    if (!(mysql->server_version = strdup(ver)))
     {
       SET_CLIENT_ERROR(mysql, CR_OUT_OF_MEMORY, SQLSTATE_UNKNOWN, 0);
       goto error;
     }
   }
-  end+= strlen(end) + 1;
+  end= is_zt + 1;
 
   mysql->thread_id=uint4korr(end);
   end+=4;
@@ -2151,13 +2212,15 @@ restart:
   /* 1st pad */
   end++;
 
-  if (end + 1<= end_pkt)
+  remaining= (size_t)(end_pkt - end);
+
+  if (remaining >= 2)
   {
     mysql->server_capabilities=uint2korr(end);
   }
 
   /* mysql 5.5 protocol */
-  if (end + 18 <= end_pkt)
+  if (remaining >= 18)
   {
     mysql->server_language= uint1korr(end + 2);
     mysql->server_status= uint2korr(end + 3);
@@ -2172,22 +2235,21 @@ restart:
   }
 
   /* pad 2 */
-  end+= 18;
-
-  /* second scramble package */
-  if (end + SCRAMBLE_LENGTH - SCRAMBLE_LENGTH_323 + 1 <= end_pkt)
+  if (remaining >= 18 &&
+      remaining - 18 >= SCRAMBLE_LENGTH - SCRAMBLE_LENGTH_323 + 1)
   {
+    end += 18;
     memcpy(end - SCRAMBLE_LENGTH_323, scramble_data, SCRAMBLE_LENGTH_323);
     scramble_data= end - SCRAMBLE_LENGTH_323;
     if (mysql->server_capabilities & CLIENT_PLUGIN_AUTH)
     {
       scramble_len= pkt_scramble_len;
+      if (scramble_len > (size_t)(end_pkt - scramble_data))
+        goto malformed_packet;
       scramble_plugin= scramble_data + scramble_len;
-      if (scramble_data + scramble_len > end_pkt)
-      {
-        SET_CLIENT_ERROR(mysql, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, 0);
-        goto error;
-      }
+      /* plugin name must be zero terminated */
+      if (!memchr(scramble_plugin, 0, (size_t)(end_pkt - scramble_plugin)))
+        goto malformed_packet;
     } else
     {
       scramble_len= (uint)(end_pkt - scramble_data);
@@ -2292,6 +2354,9 @@ restart:
   free(host_copy);
 
   return(mysql);
+
+malformed_packet:
+  SET_CLIENT_ERROR(mysql, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, 0);
 
 error:
   /* Free allocated memory */
@@ -2412,7 +2477,7 @@ my_bool STDCALL mariadb_reconnect(MYSQL *mysql)
     /* don't free options (CONC-118) */
     memset(&tmp_mysql.options, 0, sizeof(struct st_mysql_options));
     my_set_error(mysql, tmp_mysql.net.last_errno,
-                        tmp_mysql.net.sqlstate,
+                        tmp_mysql.net.sqlstate, "%s", 
                         tmp_mysql.net.last_error);
     mysql_close(&tmp_mysql);
     return(1);
@@ -2633,6 +2698,7 @@ static void mysql_close_options(MYSQL *mysql)
     free(mysql->options.extension->url);
     free(mysql->options.extension->connection_handler);
     free(mysql->options.extension->proxy_header);
+    free(mysql->options.extension->server_public_key);
     if(ma_hashtbl_inited(&mysql->options.extension->connect_attrs))
       ma_hashtbl_free(&mysql->options.extension->connect_attrs);
     if (ma_hashtbl_inited(&mysql->options.extension->userdata))
