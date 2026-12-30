@@ -106,7 +106,7 @@ void stmt_set_error(MYSQL_STMT *stmt,
     if (IS_MYSQL_ERROR(error_nr) || IS_MARIADB_ERROR(error_nr))
       errmsg= ER(error_nr);
     else {
-      snprintf(stmt->last_error, MYSQL_ERRMSG_SIZE - 1,
+      snprintf(stmt->last_error, MYSQL_ERRMSG_SIZE,
                ER_UNKNOWN_ERROR_CODE, error_nr);
       stmt->last_error[MYSQL_ERRMSG_SIZE - 1]= 0;
       return;
@@ -114,7 +114,7 @@ void stmt_set_error(MYSQL_STMT *stmt,
   }
 
   va_start(ap, format);
-  vsnprintf(stmt->last_error, MYSQL_ERRMSG_SIZE - 1, errmsg, ap);
+  vsnprintf(stmt->last_error, MYSQL_ERRMSG_SIZE, errmsg, ap);
   va_end(ap);
   stmt->last_error[MYSQL_ERRMSG_SIZE - 1]= 0;
 }
