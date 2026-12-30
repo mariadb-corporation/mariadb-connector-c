@@ -65,6 +65,12 @@ FOREACH(API_TEST ${API_TESTS})
   ENDIF()
 ENDFOREACH(API_TEST)
 
+# dirty_stack() in connection.c needs a big stack frame on purpose
+IF(NOT MSVC)
+  SET_PROPERTY(TARGET connection APPEND PROPERTY
+               COMPILE_OPTIONS -Wno-frame-larger-than)
+ENDIF()
+
 FOREACH(API_TEST ${MANUAL_TESTS})
   ADD_EXECUTABLE(${API_TEST} ${API_TEST}.c)
   TARGET_LINK_LIBRARIES(${API_TEST} cctap ma_getopt mariadbclient)
