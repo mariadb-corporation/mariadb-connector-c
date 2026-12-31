@@ -1,5 +1,5 @@
 /************************************************************************************
-  Copyright (C) 2017, 2022, MariaDB Corporation AB
+  Copyright (C) 2017, 2026, MariaDB plc
 
   This library is free software; you can redistribute it and/or
   modify it under the terms of the GNU Library General Public
@@ -161,7 +161,7 @@ end:
 
 static int auth_sha256_client(MYSQL_PLUGIN_VIO *vio, MYSQL *mysql)
 {
-  unsigned char *packet;
+  unsigned char *packet, scramble[SCRAMBLE_LENGTH];
   int packet_length;
   int rc= CR_ERROR;
   char passwd[MAX_PW_LEN];
@@ -193,8 +193,7 @@ static int auth_sha256_client(MYSQL_PLUGIN_VIO *vio, MYSQL *mysql)
   if (packet_length != SCRAMBLE_LENGTH + 1)
     return CR_SERVER_HANDSHAKE_ERR;
 
-  memmove(mysql->scramble_buff, packet, SCRAMBLE_LENGTH);
-  mysql->scramble_buff[SCRAMBLE_LENGTH]= 0;
+  memcpy(scramble, packet, SCRAMBLE_LENGTH);
 
   /* if a tls session is active we need to send plain password */
   if (mysql->client_flag & CLIENT_SSL)
@@ -281,7 +280,7 @@ static int auth_sha256_client(MYSQL_PLUGIN_VIO *vio, MYSQL *mysql)
 
   /* xor password with scramble */
   for (i=0; i < pwlen; i++)
-    passwd[i]^= *(mysql->scramble_buff + i % SCRAMBLE_LENGTH);
+    passwd[i]^= scramble[i % SCRAMBLE_LENGTH];
 
   /* encrypt scrambled password */
 #if defined(HAVE_OPENSSL)
