@@ -959,7 +959,79 @@ static int test_gb18030_escape(MYSQL *unused __attribute__((unused)))
   return OK;
 }
 
+/* ujis: the output must be exactly what is expected */
+static int check_trailing(const char *csname, const char *in, size_t len,
+                          const char *want, size_t want_len)
+{
+  const MARIADB_CHARSET_INFO *cs= mariadb_get_charset_by_name(csname);
+  char out[32];
+  size_t outlen, i;
+
+  if (!cs)
+  {
+    diag("%s is not in the client's charset table", csname);
+    return FAIL;
+  }
+  outlen= mysql_cset_escape_slashes(cs, out, in, len);
+  if (outlen != want_len || memcmp(out, want, want_len))
+  {
+    diag("%s: expected %lu bytes, got %lu:", csname,
+         (unsigned long)want_len, (unsigned long)outlen);
+    for (i= 0; i < outlen && i < sizeof(out); i++)
+      diag("  [%lu] 0x%02X", (unsigned long)i, (unsigned char)out[i]);
+    return FAIL;
+  }
+  return OK;
+}
+
+/* ucs2/utf32: only check that the byte after the input is never copied */
+static int check_no_overread(const char *csname, const char *in, size_t len)
+{
+  const MARIADB_CHARSET_INFO *cs= mariadb_get_charset_by_name(csname);
+  char out[32];
+  size_t outlen, i;
+
+  if (!cs)
+  {
+    diag("%s is not in the client's charset table", csname);
+    return FAIL;
+  }
+  outlen= mysql_cset_escape_slashes(cs, out, in, len);
+  if (outlen == (size_t)~0 || outlen > 2 * len)
+  {
+    diag("%s: unexpected length %lu", csname, (unsigned long)outlen);
+    return FAIL;
+  }
+  for (i= 0; i < outlen; i++)
+    if (out[i] == in[len])
+    {
+      diag("%s: the byte after the input was copied", csname);
+      return FAIL;
+    }
+  return OK;
+}
+
+/* in[len] is a byte that would complete the character: it must not be used */
+static int test_mb_trailing_byte(MYSQL *unused __attribute__((unused)))
+{
+  static const char ujis_lead[]=      {(char)0xA4, (char)0xA1};
+  static const char ujis_ss2[]=       {(char)0x8E, (char)0xA1};
+  static const char want_ujis_lead[]= {'\\', (char)0xA4};
+  static const char want_ujis_ss2[]=  {'\\', (char)0x8E};
+  static const char ucs2_in[]=        {0x01, 'B'};
+  static const char utf32_in[]=       {0x01, 'B', 'C', 'D'};
+
+  FAIL_IF(check_trailing("ujis", ujis_lead, 1, want_ujis_lead, 2) != OK,
+          "ujis lead");
+  FAIL_IF(check_trailing("ujis", ujis_ss2, 1, want_ujis_ss2, 2) != OK,
+          "ujis ss2");
+  FAIL_IF(check_no_overread("ucs2", ucs2_in, 1) != OK, "ucs2");
+  FAIL_IF(check_no_overread("utf32", utf32_in, 1) != OK, "utf32");
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
+  {"test_mb_trailing_byte", test_mb_trailing_byte, TEST_CONNECTION_NONE, 0,  NULL, NULL},
   {"test_gb18030_escape", test_gb18030_escape, TEST_CONNECTION_NONE, 0,  NULL, NULL},
   {"test_conc223", test_conc223, TEST_CONNECTION_DEFAULT, 0,  NULL, NULL},
   {"charset_auto", charset_auto, TEST_CONNECTION_DEFAULT, 0,  NULL, NULL},

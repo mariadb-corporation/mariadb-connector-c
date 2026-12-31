@@ -408,9 +408,9 @@ static unsigned int mysql_mbcharlen_sjis(unsigned int sjis)
 
 
 /* {{{ ucs2 functions */
-static unsigned int check_mb_ucs2(const char *start __attribute((unused)), const char *end __attribute((unused)))
+static unsigned int check_mb_ucs2(const char *start, const char *end)
 {
-  return 2; /* always 2 */
+  return (end - start >= 2) ? 2 : 0; /* always 2 */
 }
 
 static unsigned int mysql_mbcharlen_ucs2(unsigned int ucs2 __attribute((unused)))
@@ -428,16 +428,21 @@ static unsigned int mysql_mbcharlen_ucs2(unsigned int ucs2 __attribute((unused))
 
 static unsigned int check_mb_ujis(const char *start, const char *end)
 {
-  if (*(uchar*)start < 0x80) {
-    return 0;  /* invalid ujis character */
+  ptrdiff_t left= end - start;
+
+  if (left < 1 || *(uchar*)start < 0x80) {
+    return 0;  /* nothing left or invalid ujis character */
   }
-  if (valid_ujis(*(start)) && valid_ujis(*((start)+1))) {
-    return 2;
+
+  if (left >= 2) {
+    if (valid_ujis(*(start)) && valid_ujis(*((start)+1))) {
+      return 2;
+    }
+    if (valid_ujis_ss2(*(start)) && valid_ujis_kata(*((start)+1))) {
+      return 2;
+    }
   }
-  if (valid_ujis_ss2(*(start)) && valid_ujis_kata(*((start)+1))) {
-    return 2;
-  }
-  if (valid_ujis_ss3(*(start)) && (end-start) > 2 && valid_ujis(*((start)+1)) && valid_ujis(*((start)+2))) {
+  if (left >= 3 && valid_ujis_ss3(*(start)) && (end-start) > 2 && valid_ujis(*((start)+1)) && valid_ujis(*((start)+2))) {
     return 3;
   }
   return 0;
@@ -482,9 +487,9 @@ static uint mysql_mbcharlen_utf16(unsigned int utf16)
 
 /* {{{ utf32 functions */
 static uint
-check_mb_utf32(const char *start __attribute((unused)), const char *end __attribute((unused)))
+check_mb_utf32(const char *start, const char *end)
 {
-  return 4;
+  return (end - start >= 4) ? 4 : 0;
 }
 
 
