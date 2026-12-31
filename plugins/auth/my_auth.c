@@ -35,6 +35,7 @@ typedef struct {
   uint packets_read, packets_written; /**< counters for send/received packets */
   my_bool mysql_change_user;          /**< if it's mysql_change_user() */
   int last_read_packet_len;           /**< the length of the last *read* packet */
+  my_bool ok_received;                /**< server sent OK packet instead of plugin data */
 } MCPVIO_EXT;
 /*
 #define compile_time_assert(A) \
@@ -616,6 +617,20 @@ static int client_mpvio_read_packet(struct st_plugin_vio *mpv, uchar **buf)
   mpvio->last_read_packet_len= pkt_len;
   *buf= mysql->net.read_pos;
 
+  /*
+  conc-915: The server finished authentication before the plugin got its data (e.g.
+  --skip-grant-tables). Accept that only for plugins that can take part in
+  the TLS proof (hash_password_bin): without a valid proof such an OK is
+  still refused when the certificate could not be verified. Plugins that
+  authenticate the server themselves (GSSAPI/SSPI) have no such hook and
+  keep rejecting it.
+  */
+  if (pkt_len && **buf == 0 && hashing(mpvio->plugin))
+  {
+    mpvio->ok_received= 1;
+    return (int)packet_error;
+  }
+
   /* was it a request to change plugins ? */
   if (pkt_len && **buf == 254)
     return (int)packet_error; /* if yes, this plugin shan't continue */
@@ -651,6 +666,8 @@ static int client_mpvio_write_packet(struct st_plugin_vio *mpv,
 {
   int res;
   MCPVIO_EXT *mpvio= (MCPVIO_EXT*)mpv;
+
+  mpvio->ok_received= 0;
 
   if (mpvio->packets_written == 0)
   {
@@ -802,6 +819,7 @@ int run_plugin_auth(MYSQL *mysql, char *data, uint data_len,
   mpvio.db= db;
 
 retry:
+  mpvio.ok_received= 0;
   mpvio.plugin= auth_plugin;
 
   if (auth_plugin_name)
@@ -817,6 +835,12 @@ retry:
 
   mysql->net.read_pos[0]= 0;
   res= auth_plugin->authenticate_user((struct st_plugin_vio *)&mpvio, mysql);
+
+  if (mpvio.ok_received)
+  {
+    CLEAR_CLIENT_ERROR(mysql);
+    res= CR_OK_HANDSHAKE_COMPLETE;
+  }
 
   if ((res == CR_ERROR && !mysql->net.buff) ||
       (res > CR_OK && mysql->net.read_pos[0] != 254))
