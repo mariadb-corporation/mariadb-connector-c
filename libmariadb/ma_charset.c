@@ -503,8 +503,8 @@ mysql_mbcharlen_utf32(unsigned int utf32 __attribute((unused)))
 
 static unsigned int mysql_mbcharlen_gb18030(unsigned int c)
 {
-	if (c <= 0xFF) {
-		return !is_gb18030_odd(c);
+	if (c <= 0xFF || c >= 0xFFFFFF00U) {
+		return is_gb18030_odd(c) ? 2 : 1;
 	}
 	if (c > 0xFFFF || !is_gb18030_odd((c >> 8) & 0xFF)) {
 		return 0;

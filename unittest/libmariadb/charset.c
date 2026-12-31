@@ -919,7 +919,48 @@ static int test_conc223(MYSQL *mysql)
   return OK;
 }
 
+static int test_gb18030_escape(MYSQL *unused __attribute__((unused)))
+{
+  const MARIADB_CHARSET_INFO *cs= mariadb_get_charset_by_name("gb18030");
+  unsigned int b;
+  char out[32];
+  size_t len;
+
+  FAIL_IF(!cs, "gb18030 is not in the client's charset table");
+
+  /* a lead byte with no valid continuation is escaped on its own */
+  for (b= 0x81; b <= 0xFE; b++)
+  {
+    const char in[2]= {(char)b, '\''};
+    const char want[4]= {'\\', (char)b, '\\', '\''};
+    len= mysql_cset_escape_slashes(cs, out, in, 2);
+    if (len != 4 || memcmp(out, want, 4))
+    {
+      diag("lead byte 0x%02X before a quote is not escaped", b);
+      return FAIL;
+    }
+  }
+
+  /* a lead byte at the end of the string */
+  {
+    const char in[1]= {(char)0x81};
+    const char want[2]= {'\\', (char)0x81};
+    len= mysql_cset_escape_slashes(cs, out, in, 1);
+    FAIL_IF(len != 2 || memcmp(out, want, 2), "trailing lead byte not escaped");
+  }
+
+  /* a valid two-byte character stays as it is, the quote after it is escaped */
+  {
+    const char in[3]= {(char)0x81, '\\', '\''};
+    const char want[4]= {(char)0x81, '\\', '\\', '\''};
+    len= mysql_cset_escape_slashes(cs, out, in, 3);
+    FAIL_IF(len != 4 || memcmp(out, want, 4), "valid character changed");
+  }
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
+  {"test_gb18030_escape", test_gb18030_escape, TEST_CONNECTION_NONE, 0,  NULL, NULL},
   {"test_conc223", test_conc223, TEST_CONNECTION_DEFAULT, 0,  NULL, NULL},
   {"charset_auto", charset_auto, TEST_CONNECTION_DEFAULT, 0,  NULL, NULL},
   {"bug_8378: mysql_real_escape with gbk", bug_8378, TEST_CONNECTION_NEW, 0,  opt_bug8378,  NULL},
