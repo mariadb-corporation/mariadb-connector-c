@@ -6935,7 +6935,7 @@ static int test_conc908(MYSQL *mysql)
   rc= mysql_query(mysql, "DROP TABLE IF EXISTS t_conc908");
   check_mysql_rc(rc, mysql);
 
-  rc= mysql_query(mysql, "CREATE OR REPLACE TABLE t_conc908 (b TIME)");
+  rc= mysql_query(mysql, "CREATE TABLE t_conc908 (b TIME)");
   check_mysql_rc(rc, mysql);
 
   for (i= 0; i < sizeof(t) / sizeof(t[0]); i++)
