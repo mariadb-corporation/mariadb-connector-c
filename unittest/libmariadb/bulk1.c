@@ -1017,7 +1017,10 @@ static int test_mdev16593(MYSQL *mysql)
     MYSQL_RES *res;
     MYSQL_ROW row;
     MYSQL_STMT *stmt= mysql_stmt_init(mysql);
-    rc= mysql_query(mysql, "CREATE OR REPLACE TABLE t1 (a int not null auto_increment primary key, b int)");
+
+    rc= mysql_query(mysql, "DROP TABLE IF EXISTS t1");
+    check_mysql_rc(rc, mysql);
+    rc= mysql_query(mysql, "CREATE TABLE t1 (a int not null auto_increment primary key, b int)");
     check_mysql_rc(rc, mysql);
     switch (i) {
     case 0:

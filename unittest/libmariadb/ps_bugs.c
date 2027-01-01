@@ -5733,7 +5733,10 @@ static int test_conc633(MYSQL *mysql)
     goto end;
   }
 
-  rc= mysql_query(my, "CREATE OR REPLACE TABLE conc633 (a int)");
+  rc= mysql_query(my, "DROP TABLE IF EXISTS conc633");
+  check_mysql_rc(rc, mysql);
+
+  rc= mysql_query(my, "CREATE TABLE conc633 (a int)");
   check_mysql_rc(rc, mysql);
 
   rc= mysql_query(mysql, "SET @@lock_wait_timeout=3");
