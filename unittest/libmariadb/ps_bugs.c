@@ -5057,6 +5057,61 @@ static int test_conc_fraction(MYSQL *mysql)
   return OK;
 }
 
+/* CONC-917: text after the fraction of a second must not change its value */
+static int test_conc917(MYSQL *mysql)
+{
+  struct {
+    const char *query;
+    enum enum_field_types buffer_type;
+    unsigned long second_part;
+  } tests[]= {
+    {"SELECT '2024-02-29 11:22:33.5'",          MYSQL_TYPE_DATETIME,  500000},
+    {"SELECT '2024-02-29 11:22:33.5Z'",         MYSQL_TYPE_DATETIME,  500000},
+    {"SELECT '2024-02-29 11:22:33.5+01:00'",    MYSQL_TYPE_DATETIME,  500000},
+    {"SELECT '2024-02-29 11:22:33.05 UTC'",     MYSQL_TYPE_TIMESTAMP, 50000},
+    {"SELECT '2024-02-29 11:22:33.123456Z'",    MYSQL_TYPE_DATETIME,  123456},
+    {"SELECT '2024-02-29 11:22:33.1234567Z'",   MYSQL_TYPE_DATETIME,  123456},
+    {"SELECT '2024-02-29 11:22:33.Z'",          MYSQL_TYPE_DATETIME,  0},
+    {"SELECT '11:22:33.25abc'",                 MYSQL_TYPE_TIME,      250000},
+    {NULL, MYSQL_TYPE_NULL, 0}
+  };
+  int i;
+
+  for (i= 0; tests[i].query; i++)
+  {
+    MYSQL_STMT *stmt= mysql_stmt_init(mysql);
+    MYSQL_BIND bind;
+    MYSQL_TIME tm;
+    int rc;
+
+    rc= mysql_stmt_prepare(stmt, SL(tests[i].query));
+    check_stmt_rc(rc, stmt);
+    rc= mysql_stmt_execute(stmt);
+    check_stmt_rc(rc, stmt);
+
+    memset(&bind, 0, sizeof(bind));
+    memset(&tm, 0, sizeof(tm));
+    bind.buffer_type= tests[i].buffer_type;
+    bind.buffer= &tm;
+    bind.buffer_length= sizeof(tm);
+    rc= mysql_stmt_bind_result(stmt, &bind);
+    check_stmt_rc(rc, stmt);
+    rc= mysql_stmt_fetch(stmt);
+    check_stmt_rc(rc, stmt);
+    mysql_stmt_close(stmt);
+
+    if (tm.hour != 11 || tm.minute != 22 || tm.second != 33 ||
+        tm.second_part != tests[i].second_part)
+    {
+      diag("%s: expected 11:22:33 and second_part %lu, got %u:%u:%u and %lu",
+           tests[i].query, tests[i].second_part, tm.hour, tm.minute, tm.second,
+           tm.second_part);
+      return FAIL;
+    }
+  }
+  return OK;
+}
+
 static int test_zerofill_1byte(MYSQL *mysql)
 {
   MYSQL_STMT *stmt= mysql_stmt_init(mysql);
@@ -7157,6 +7212,7 @@ struct my_tests_st my_tests[] = {
   {"test_stiny_bug", test_stiny_bug, TEST_CONNECTION_DEFAULT, 0, NULL , NULL},
   {"test_bug53311", test_bug53311, TEST_CONNECTION_NEW, 0, NULL , NULL},
   {"test_conc_fraction", test_conc_fraction, TEST_CONNECTION_DEFAULT, 0, NULL , NULL},
+  {"test_conc917", test_conc917, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
   {"test_str_to_int", test_str_to_int, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
   {NULL, NULL, 0, 0, NULL, NULL}
 };
