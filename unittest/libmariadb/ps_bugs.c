@@ -7091,7 +7091,86 @@ static int test_conc917(MYSQL *m)
   return OK;
 }
 
+static int test_conc919(MYSQL *mysql)
+{
+  const char *q= "SELECT TIME'30:15:00'";
+  const char *p= "SELECT CAST(? AS CHAR)";
+  char r[30]= "";
+  unsigned long r_length= 0;
+  MYSQL_TIME t;
+  MYSQL_BIND b;
+  MYSQL_STMT *stmt;
+  int rc;
+
+  memset(&t, 0, sizeof(t));
+  memset(&b, 0, sizeof(b));
+
+  /* Step 1: fetch TIME'30:15:00' into a MYSQL_TYPE_DATETIME buffer */
+  stmt= mysql_stmt_init(mysql);
+  FAIL_IF(!stmt, mysql_error(mysql));
+
+  b.buffer_type= MYSQL_TYPE_DATETIME;
+  b.buffer= &t;
+
+  rc= mysql_stmt_prepare(stmt, q, (unsigned long) strlen(q));
+  check_stmt_rc(rc, stmt);
+
+  rc= mysql_stmt_execute(stmt);
+  check_stmt_rc(rc, stmt);
+
+  rc= mysql_stmt_bind_result(stmt, &b);
+  check_stmt_rc(rc, stmt);
+
+  rc= mysql_stmt_fetch(stmt);
+  check_stmt_rc(rc, stmt);
+
+  diag("%s into MYSQL_TYPE_DATETIME: day %u, hour %u, minute %u",
+       q, t.day, t.hour, t.minute);
+  FAIL_IF(t.minute != 15, "wrong minute value");
+
+  mysql_stmt_close(stmt);
+
+  /* Step 2: send that value back as a MYSQL_TYPE_TIME parameter */
+  stmt= mysql_stmt_init(mysql);
+  FAIL_IF(!stmt, mysql_error(mysql));
+
+  b.buffer_type= MYSQL_TYPE_TIME;
+  b.buffer= &t;
+
+  rc= mysql_stmt_prepare(stmt, p, (unsigned long) strlen(p));
+  check_stmt_rc(rc, stmt);
+
+  rc= mysql_stmt_bind_param(stmt, &b);
+  check_stmt_rc(rc, stmt);
+
+  rc= mysql_stmt_execute(stmt);
+  check_stmt_rc(rc, stmt);
+
+  memset(&b, 0, sizeof(b));
+  b.buffer_type= MYSQL_TYPE_STRING;
+  b.buffer= r;
+  b.buffer_length= sizeof(r) - 1;
+  b.length= &r_length;
+
+  rc= mysql_stmt_bind_result(stmt, &b);
+  check_stmt_rc(rc, stmt);
+
+  rc= mysql_stmt_fetch(stmt);
+  check_stmt_rc(rc, stmt);
+
+  r[r_length < sizeof(r) ? r_length : sizeof(r) - 1]= 0;
+  diag("%s with that value as MYSQL_TYPE_TIME parameter: %s", p, r);
+
+  mysql_stmt_close(stmt);
+
+  FAIL_IF(strcmp(r, "30:15:00"),
+          "TIME'30:15:00' did not round-trip through MYSQL_TYPE_TIME");
+
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
+  {"test_conc919", test_conc919, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc917", test_conc917, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc910", test_conc910, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc908", test_conc908, TEST_CONNECTION_NEW, 0, NULL, NULL},
