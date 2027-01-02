@@ -2675,6 +2675,14 @@ static const struct infile_case infile_cases[]= {
   {"local-infile=ONN\n",      1, 0, "garbage -> off"},
   {"local-infile\n",          1, 0, "bare option -> off (val_int stays 0)"},
   {"local-infile=\n",         1, 0, "empty value -> off"},
+
+  /* CONC-899: disable-local-infile crashed */
+  {"disable-local-infile\n",     1, 0, "disable, bare option"},
+  {"disable-local-infile=1\n",   1, 0, "disable=1"},
+  {"disable_local_infile=ON\n",  1, 0, "disable=ON, underscore spelling"},
+  {"disable-local-infile=ONN\n", 1, 0, "disable, garbage -> off"},
+  {"disable-local-infile=0\n",   1, 1, "disable=0 keeps preset 1"},
+  {"disable-local-infile=0\n",   0, 0, "disable=0 keeps preset 0"},
   {NULL, 0, 0, NULL}
 };
 
@@ -3019,6 +3027,30 @@ end:
   return result;
 }
 
+/* CONC-899: disable-local-infile in a connection string crashed */
+static int test_conc899(MYSQL *unused __attribute__((unused)))
+{
+  MYSQL *mysql= mysql_init(NULL);
+  unsigned int val= 1;
+
+  FAIL_IF(!mysql, "mysql_init failed");
+  mysql_options(mysql, MYSQL_OPT_LOCAL_INFILE, &val);
+
+  /* The connect is expected to fail, see test_conc897 */
+  if (mysql_real_connect(mysql, "host=127.0.0.1;port=1;connect-timeout=1;"
+                         "disable-local-infile=1", NULL, NULL, NULL, 0, NULL,
+                         CLIENT_REMEMBER_OPTIONS))
+  {
+    diag("unexpected successful connect");
+    mysql_close(mysql);
+    return FAIL;
+  }
+  mysql_get_optionv(mysql, MYSQL_OPT_LOCAL_INFILE, &val);
+  mysql_close(mysql);
+  FAIL_IF(val, "local infile is still enabled");
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
 #ifdef WIN32
   {"test_conc760", test_conc760, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
@@ -3030,6 +3062,7 @@ struct my_tests_st my_tests[] = {
   {"test_conc885", test_conc885, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
   {"test_conc893", test_conc893, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
   {"test_conc895", test_conc895, TEST_CONNECTION_NONE, 0, NULL, NULL},
+  {"test_conc899", test_conc899, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_conc897", test_conc897, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_conc505", test_conc505, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_conc632", test_conc632, TEST_CONNECTION_NONE, 0, NULL, NULL},
