@@ -339,11 +339,8 @@ static int parse_time(const char *str, size_t length, const char **end_ptr, MYSQ
     goto end;
 
   p++;
-  if (p == end)
-  {
-    ret= 1;
+  if (p == end || *p < '0' || *p > '9')
     goto end;
-  }
 
   frac_len= MIN((size_t) 6, (size_t) (end - p));
   frac_start= p;
