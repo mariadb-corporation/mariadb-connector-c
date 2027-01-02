@@ -926,7 +926,153 @@ static int test_maxcolumns(MYSQL *mysql)
   return OK;
 }
 
+static int test_net_addr_type(MYSQL *unused __attribute__((unused)))
+{
+  MYSQL *mysql;
+  int type, got, bad;
+  int rc;
+
+  mysql= mysql_init(NULL);
+  FAIL_IF(!mysql, "mysql_init failed");
+
+  rc= mysql_get_optionv(mysql, MARIADB_OPT_NET_ADDR_TYPE, &got);
+  check_mysql_rc(rc, mysql);
+  FAIL_IF(got != MARIADB_NET_ADDR_ANY, "expected MARIADB_NET_ADDR_ANY by default");
+
+  for (type= MARIADB_NET_ADDR_IPV6; type >= MARIADB_NET_ADDR_ANY; type--)
+  {
+    rc= mysql_optionsv(mysql, MARIADB_OPT_NET_ADDR_TYPE, &type);
+    check_mysql_rc(rc, mysql);
+    rc= mysql_get_optionv(mysql, MARIADB_OPT_NET_ADDR_TYPE, &got);
+    check_mysql_rc(rc, mysql);
+    FAIL_IF(got != type, "value was not stored");
+  }
+
+  bad= MARIADB_NET_ADDR_IPV6 + 1;
+  rc= mysql_optionsv(mysql, MARIADB_OPT_NET_ADDR_TYPE, &bad);
+  FAIL_IF(!rc, "invalid value should fail");
+  FAIL_UNLESS(mysql_errno(mysql) == CR_INVALID_PARAMETER_NO,
+              "expected CR_INVALID_PARAMETER_NO");
+  bad= -1;
+  rc= mysql_optionsv(mysql, MARIADB_OPT_NET_ADDR_TYPE, &bad);
+  FAIL_IF(!rc, "negative value should fail");
+  rc= mysql_optionsv(mysql, MARIADB_OPT_NET_ADDR_TYPE, NULL);
+  FAIL_IF(!rc, "NULL should fail");
+  rc= mysql_get_optionv(mysql, MARIADB_OPT_NET_ADDR_TYPE, &got);
+  check_mysql_rc(rc, mysql);
+  FAIL_IF(got != MARIADB_NET_ADDR_ANY, "invalid value must not be stored");
+
+  mysql_close(mysql);
+  return OK;
+}
+
+/*
+  Connect to host on a new handle with MARIADB_OPT_NET_ADDR_TYPE set to type,
+  or read from group of cnf_file if cnf_file is set.
+  Returns 0 or the error number.
+*/
+static unsigned int connect_net_addr_type(const char *host, int type,
+                                          const char *cnf_file,
+                                          const char *group, int *stored)
+{
+  unsigned int err= 0;
+  MYSQL *mysql= mysql_init(NULL);
+
+  if (!mysql)
+    return CR_OUT_OF_MEMORY;
+  if (cnf_file)
+  {
+    mysql_optionsv(mysql, MYSQL_READ_DEFAULT_FILE, cnf_file);
+    mysql_optionsv(mysql, MYSQL_READ_DEFAULT_GROUP, group);
+  }
+  else
+    mysql_optionsv(mysql, MARIADB_OPT_NET_ADDR_TYPE, &type);
+  if (!my_test_connect(mysql, host, username, password, schema, port, NULL,
+                       0, 1))
+    err= mysql_errno(mysql);
+  else if (stored)
+    mysql_get_optionv(mysql, MARIADB_OPT_NET_ADDR_TYPE, stored);
+  mysql_close(mysql);
+  return err;
+}
+
+static int test_net_addr_type_ipv4(MYSQL *unused __attribute__((unused)))
+{
+  unsigned int err;
+
+  if (connect_net_addr_type("127.0.0.1", MARIADB_NET_ADDR_ANY, NULL, NULL, NULL))
+  {
+    diag("server is not reachable on 127.0.0.1");
+    return SKIP;
+  }
+  err= connect_net_addr_type("127.0.0.1", MARIADB_NET_ADDR_IPV4, NULL, NULL, NULL);
+  FAIL_IF(err, "IPv4 connection to 127.0.0.1 failed");
+  err= connect_net_addr_type("127.0.0.1", MARIADB_NET_ADDR_IPV6, NULL, NULL, NULL);
+  FAIL_IF(err != CR_UNKNOWN_HOST,
+          "IPv6 connection to 127.0.0.1 should fail with CR_UNKNOWN_HOST");
+  return OK;
+}
+
+static int test_net_addr_type_ipv6(MYSQL *unused __attribute__((unused)))
+{
+  unsigned int err;
+
+  if (connect_net_addr_type("::1", MARIADB_NET_ADDR_ANY, NULL, NULL, NULL))
+  {
+    diag("IPv6 is not available, or the server is not reachable on ::1");
+    return SKIP;
+  }
+  err= connect_net_addr_type("::1", MARIADB_NET_ADDR_IPV6, NULL, NULL, NULL);
+  FAIL_IF(err, "IPv6 connection to ::1 failed");
+  err= connect_net_addr_type("::1", MARIADB_NET_ADDR_IPV4, NULL, NULL, NULL);
+  FAIL_IF(err != CR_UNKNOWN_HOST,
+          "IPv4 connection to ::1 should fail with CR_UNKNOWN_HOST");
+  return OK;
+}
+
+static int test_net_addr_type_cnf(MYSQL *unused __attribute__((unused)))
+{
+  const char *cnf= "./net_addr_type.cnf";
+  unsigned int err_ipv4, err_ipv6, err_invalid;
+  int stored_ipv4= -1, stored_invalid= -1;
+  FILE *fp;
+
+  if (connect_net_addr_type("127.0.0.1", MARIADB_NET_ADDR_ANY, NULL, NULL, NULL))
+  {
+    diag("server is not reachable on 127.0.0.1");
+    return SKIP;
+  }
+  if (!(fp= fopen(cnf, "w")))
+    return FAIL;
+  fprintf(fp, "[net_addr_type_ipv4]\nnet_address_type=1\n");
+  fprintf(fp, "[net_addr_type_ipv6]\nnet-address-type=2\n");
+  fprintf(fp, "[net_addr_type_invalid]\nnet-address-type=3\n");
+  fclose(fp);
+
+  err_ipv4= connect_net_addr_type("127.0.0.1", 0, cnf, "net_addr_type_ipv4",
+                                  &stored_ipv4);
+  err_ipv6= connect_net_addr_type("127.0.0.1", 0, cnf, "net_addr_type_ipv6",
+                                  NULL);
+  err_invalid= connect_net_addr_type("127.0.0.1", 0, cnf,
+                                     "net_addr_type_invalid", &stored_invalid);
+  remove(cnf);
+
+  FAIL_IF(err_ipv4, "IPv4 connection to 127.0.0.1 failed");
+  FAIL_IF(stored_ipv4 != MARIADB_NET_ADDR_IPV4,
+          "expected MARIADB_NET_ADDR_IPV4");
+  FAIL_IF(err_ipv6 != CR_UNKNOWN_HOST,
+          "IPv6 connection to 127.0.0.1 should fail with CR_UNKNOWN_HOST");
+  FAIL_IF(err_invalid, "connection with an invalid value in the file failed");
+  FAIL_IF(stored_invalid != MARIADB_NET_ADDR_ANY,
+          "invalid value must not be stored");
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
+  {"test_net_addr_type", test_net_addr_type, TEST_CONNECTION_NONE, 0, NULL, NULL},
+  {"test_net_addr_type_ipv4", test_net_addr_type_ipv4, TEST_CONNECTION_NONE, 0, NULL, NULL},
+  {"test_net_addr_type_ipv6", test_net_addr_type_ipv6, TEST_CONNECTION_NONE, 0, NULL, NULL},
+  {"test_net_addr_type_cnf", test_net_addr_type_cnf, TEST_CONNECTION_NONE, 0, NULL, NULL},
   {"test_maxcolumns", test_maxcolumns, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc624", test_conc624, TEST_CONNECTION_DEFAULT, 0, NULL, NULL},
   {"test_conc75", test_conc75, TEST_CONNECTION_DEFAULT, 0,  NULL,  NULL},
