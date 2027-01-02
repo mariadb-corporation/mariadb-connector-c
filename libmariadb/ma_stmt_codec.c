@@ -1136,7 +1136,11 @@ static void convert_to_datetime(MYSQL_BIND *r_param, MYSQL_TIME *t,
   {
     t->hour= (uint) to[4];
     if (type == MYSQL_TYPE_TIME)
+    {
+      /* The hour holds the whole value, don't return the days twice */
       t->hour+= t->day * 24;
+      t->day= 0;
+    }
     t->minute= (uint) to[5];
     t->second= (uint) to[6];
     if (has_date)
