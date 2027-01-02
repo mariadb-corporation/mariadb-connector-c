@@ -7052,7 +7052,47 @@ static int test_conc910(MYSQL *mysql)
   return OK;
 }
 
+#include <stdio.h>
+#include <string.h>
+#include <mysql.h>
+
+static int test_conc917(MYSQL *m)
+{
+  MYSQL_TIME t;
+  MYSQL_BIND b;
+  int rc;
+  const char *q[]= {"SELECT '2024-02-29 11:22:33.5'",
+                  "SELECT '2024-02-29 11:22:33.5+01:00'",
+                  "SELECT '2024-02-29 11:22:33.50000000'",
+                  "SELECT '2024-02-29 11:22:33.5Z'",
+                  "SELECT '2024-02-29 11:22:33.'",
+                  "SELECT '2024-02-29 11:22:33.Z'",
+                  NULL};
+  ulong expected[] = {500000,
+                      500000,
+                      500000,
+                      500000,
+                      0,
+                      0};
+  int i;
+
+  for (i=0; q[i]; i++) {
+    MYSQL_STMT *s= mysql_stmt_init(m);
+    memset(&t, 0, sizeof(t));
+    memset(&b, 0, sizeof(b));
+    b.buffer_type= MYSQL_TYPE_DATETIME;
+    b.buffer= &t;
+    rc= mysql_stmt_prepare(s, SL(q[i])) || mysql_stmt_execute(s) || mysql_stmt_bind_result(s, &b) || mysql_stmt_fetch(s);
+    diag("%s: %s, second %u, second_part %lu", q[i], rc ? mysql_stmt_error(s) : "OK", t.second, t.second_part);
+    mysql_stmt_close(s);
+    if (t.second_part != expected[i])
+      return FAIL;
+  }
+  return OK;
+}
+
 struct my_tests_st my_tests[] = {
+  {"test_conc917", test_conc917, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc910", test_conc910, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc908", test_conc908, TEST_CONNECTION_NEW, 0, NULL, NULL},
   {"test_conc903", test_conc903, TEST_CONNECTION_NEW, 0, NULL, NULL},

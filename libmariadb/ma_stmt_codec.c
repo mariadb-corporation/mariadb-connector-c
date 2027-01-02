@@ -307,60 +307,71 @@ static const unsigned int frac_mul[] = { 1000000,100000,10000,1000,100,10 };
 static int parse_time(const char *str, size_t length, const char **end_ptr, MYSQL_TIME *tm)
 {
   int err= 0;
-  const char *p = str;
-  const char *end = str + length;
+  const char *p= str;
+  const char *end= str + length;
+  const char *frac_start;
   size_t frac_len;
-  int ret=1;
+  int ret= 1;
+  size_t digits;
 
-  tm->hour = my_strtoui(p, end-p, &p, &err);
-  if (err || tm->hour > 838 || p == end || *p != ':' )
+  tm->hour= my_strtoui(p, end - p, &p, &err);
+  if (err || tm->hour > 838 || p == end || *p != ':')
     goto end;
 
   p++;
-  tm->minute = my_strtoui(p, end-p, &p, &err);
+  tm->minute= my_strtoui(p, end - p, &p, &err);
   if (err || tm->minute > 59 || p == end || *p != ':')
     goto end;
 
   p++;
-  tm->second = my_strtoui(p, end-p, &p, &err);
+  tm->second= my_strtoui(p, end - p, &p, &err);
   if (err || tm->second > 59)
     goto end;
 
-  ret = 0;
-  tm->second_part = 0;
+  ret= 0;
+  tm->second_part= 0;
 
   if (p == end)
     goto end;
 
-  /* Check for fractional part*/
+  /* Check for fractional part */
   if (*p != '.')
     goto end;
 
   p++;
-  frac_len = MIN(6,end-p);
-
-  tm->second_part = my_strtoui(p, frac_len, &p, &err);
-  if (err)
-    goto end;
-
-  if (frac_len < 6)
-    tm->second_part *= frac_mul[frac_len];
-
-  ret = 0;
-
-  /* Consume whole fractional part, even after 6 digits.*/
-  p += frac_len;
-  while(p < *end_ptr)
+  if (p == end)
   {
-    if (*p < '0' || *p > '9')
-      break;
-    p++;
+    ret= 1;
+    goto end;
   }
+
+  frac_len= MIN((size_t) 6, (size_t) (end - p));
+  frac_start= p;
+
+  tm->second_part= my_strtoui(p, frac_len, &p, &err);
+  if (err)
+  {
+    ret= 1;
+    goto end;
+  }
+
+  if ((digits= (size_t) (p - frac_start)) == 0)
+  {
+    ret= 1;
+    goto end;
+  }
+
+  if (digits < 6)
+    tm->second_part*= frac_mul[digits];
+
+  /* Consume the rest of the fractional part, even after 6 digits, abort on non-digit. */
+  while (p < end && *p >= '0' && *p <= '9')
+    p++;
+
 end:
-  *end_ptr = p;
+  *end_ptr= p;
   return ret;
 }
-
 
 /*
   Parse date, in MySQL format.
