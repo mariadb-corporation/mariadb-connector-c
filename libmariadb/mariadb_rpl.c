@@ -1,5 +1,5 @@
 /************************************************************************************
-    Copyright (C) 2018,2022 MariaDB Corporation AB
+    Copyright (C) 2018, 2026, MariaDB plc
 
    This library is free software; you can redistribute it and/or
    modify it under the terms of the GNU Library General Public
@@ -1695,7 +1695,6 @@ MARIADB_RPL_EVENT * STDCALL mariadb_rpl_fetch(MARIADB_RPL *rpl, MARIADB_RPL_EVEN
     }
     case BINLOG_CHECKPOINT_EVENT:
     {
-      size_t pad;
       uint32_t payload_len;
 
       if (post_header_len < 4)
@@ -1707,8 +1706,7 @@ MARIADB_RPL_EVENT * STDCALL mariadb_rpl_fetch(MARIADB_RPL *rpl, MARIADB_RPL_EVEN
       ev= ev_start + post_header_len;
 
       /* payload: filename */
-      pad = (rpl->use_checksum ? 4 : 0) + (EVENT_HEADER_OFS - 1);
-      RPL_CALC_SAFE_HDR_LEN(rpl_event->event_length, (ev - ev_start), pad, len, malformed_packet);
+      RPL_CALC_SAFE_LEN(ev, ev_end, rpl->use_checksum, len, malformed_packet);
 
       if ((size_t)payload_len > len)
         goto malformed_packet;
