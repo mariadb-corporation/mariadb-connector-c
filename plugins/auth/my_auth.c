@@ -620,6 +620,44 @@ static void client_mpvio_info(MYSQL_PLUGIN_VIO *vio,
   mpvio_info(mpvio->mysql->net.pvio, info);
 }
 
+/* returns TRUE if name is an entry of a list separated by ',' or ';'.
+   Blanks around an entry are ignored. */
+static my_bool ma_plugin_in_list(const char *list, const char *name)
+{
+  size_t name_len;
+
+  if (!list || !name || !*name)
+    return FALSE;
+  name_len= strlen(name);
+
+  while (*list)
+  {
+    const char *start, *end;
+
+    /* skip leading blanks */
+    while (*list == ' ' || *list == '\t')
+      list++;
+    start= list;
+
+    /* find the end of the entry */
+    while (*list && *list != ',' && *list != ';')
+      list++;
+    end= list;
+
+    /* skip trailing blanks */
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+      end--;
+
+    if ((size_t)(end - start) == name_len &&
+        !strncmp(start, name, name_len))
+      return TRUE;
+
+    if (*list)
+      list++;                 /* skip the separator */
+  }
+  return FALSE;
+}
+
 /**
   Client side of the plugin driver authentication.
 
@@ -689,12 +727,12 @@ retry:
   mpvio.plugin= auth_plugin;
 
   if (auth_plugin_name &&
-     mysql->options.extension &&
-     mysql->options.extension->restricted_auth)
+     (mysql->options.extension && mysql->options.extension->restricted_auth))
   {
-    if (!strstr(mysql->options.extension->restricted_auth, auth_plugin_name))
+    if (!ma_plugin_in_list(mysql->options.extension->restricted_auth, auth_plugin_name))
     {
-      my_set_error(mysql, CR_PLUGIN_NOT_ALLOWED, SQLSTATE_UNKNOWN, 0, data_plugin);
+      my_set_error(mysql, CR_PLUGIN_NOT_ALLOWED, SQLSTATE_UNKNOWN, 0,
+                   auth_plugin_name);
       return 1;
     }
   }
